@@ -22,5 +22,7 @@ dependencies:
       - hist
       - h5py
       - joblib
+      - pyyaml                              # --config YAML files
+      - mlflow>=2.17,<3                     # tracking of all trainings (MLflow 2.x: works with numpy < 2)
       - ipykernel
       # - hls4ml                            # only needed for export_hls4ml.py (firmware export)

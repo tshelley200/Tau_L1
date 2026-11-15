@@ -3,12 +3,25 @@
 #
 #   jobs/submit_train.sh                       # uses jobs/train_jobs.txt
 #   jobs/submit_train.sh jobs/my_jobs.txt      # another list
+#   jobs/submit_train.sh configs/study1/*.yaml # one job per YAML config (job name = file name without .yaml)
 #   DRY_RUN=1 jobs/submit_train.sh             # only print the commands, submit nothing
 #
-# Resources (partition, GPU, memory, time) and folders come from jobs/settings.sh.
+# Resources (partition, GPU, memory, time) and folders come from jobs/settings.sh. Change them for one submission
+# on the command line, e.g.   PARTITION=gpu_test MEM=16G TIME=0-01:00 jobs/submit_train.sh configs/test/*.yaml
 
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "$REPO_DIR/jobs/settings.sh"
+
+# YAML configs given? -> write them as a job list ("<name> --config <file>") and submit that
+if [[ "$1" == *.yaml || "$1" == *.yml ]]; then
+    mkdir -p "$LOG_DIR"
+    YAML_LIST="$LOG_DIR/yaml_jobs_$(date +%Y%m%d_%H%M%S).txt"
+    for f in "$@"; do
+        [ -f "$f" ] || { echo "Config not found: $f"; exit 1; }
+        echo "$(basename "${f%.*}") --config $(realpath "$f")" >> "$YAML_LIST"
+    done
+    set -- "$YAML_LIST"
+fi
 
 JOB_LIST=$(realpath "${1:-$REPO_DIR/jobs/train_jobs.txt}")
 [ -f "$JOB_LIST" ] || { echo "Job list not found: $JOB_LIST"; exit 1; }
@@ -22,6 +35,7 @@ DUP=$(echo "$LINES" | awk '{print $1}' | sort | uniq -d)
 [ -z "$DUP" ] || { echo "Duplicate job names in $JOB_LIST: $DUP"; exit 1; }
 
 echo "$N job(s) from $JOB_LIST  ->  models in $MODEL_DIR"
+echo "Each job: partition=$PARTITION, GPUs=$GPUS, CPUs=$CPUS, memory=$MEM, time=$TIME  |  MLflow: $MLFLOW_TRACKING_URI"
 echo "$LINES" | awk '{printf "  %2d  %s\n", NR, $1}'
 
 if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -32,8 +46,9 @@ if [ "${DRY_RUN:-0}" = "1" ]; then
 fi
 
 mkdir -p "$LOG_DIR" "$MODEL_DIR"
+GRES=""; [ "${GPUS:-0}" -gt 0 ] && GRES="--gres=gpu:$GPUS"   # GPUS=0: CPU-only jobs
 sbatch --array=1-"$N"%"$MAX_PARALLEL" \
-       --partition="$PARTITION" --gres=gpu:"$GPUS" --cpus-per-task="$CPUS" --mem="$MEM" --time="$TIME" \
+       --partition="$PARTITION" $GRES --cpus-per-task="$CPUS" --mem="$MEM" --time="$TIME" \
        --output="$LOG_DIR/%x_%A_%a.out" \
        --export=ALL,REPO_DIR="$REPO_DIR",JOB_LIST="$JOB_LIST" \
        "$REPO_DIR/jobs/train_array.sbatch"

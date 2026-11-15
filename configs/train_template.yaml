@@ -1,0 +1,75 @@
+# =====================================================================
+# Template for training.py: every option, with its default value.
+# Copy this file, change what you need (you can also delete lines you don't change), then run
+#     python training.py --config configs/my_run.yaml
+# Options typed on the command line override the file, e.g.  --config my_run.yaml --epochs 3
+# null = use the default for the chosen model (see comments).
+# =====================================================================
+
+# ---------------- data ----------------
+sig_dirs:                    # signal: every .root file of these folders, pooled into one sample
+- /n/holystore01/LABS/iaifi_lab/Users/tshelley2002/L1NNTau/VBFHToTauTau_PU200
+- /n/holystore01/LABS/iaifi_lab/Users/tshelley2002/L1NNTau/VBFHToTauTau_ext_PU200
+- /n/holystore01/LABS/iaifi_lab/Users/tshelley2002/L1NNTau/GluGluHToTauTau_PU200
+- /n/holystore01/LABS/iaifi_lab/Users/tshelley2002/L1NNTau/GluGluHHTo2B2Tau_PU200
+bkg_dir: /n/holystore01/LABS/iaifi_lab/Users/tshelley2002/L1NNTau/MinBias_PU200
+qcd_dir: /n/holystore01/LABS/iaifi_lab/Users/tshelley2002/L1NNTau/QCD_Pt15To3000_PU200
+n_sig_events: all            # events to use: all or a number. Events are shuffled (data seed), the first N kept,
+n_bkg_events: all            #   then split into train / val / test. Signal = all signal folders together
+n_qcd_events: all
+model_out: /n/holystore01/LABS/iaifi_lab/Lab/phlab-l1nntau/models/test/deepset.h5   # (set automatically by jobs/)
+seed: 1111                   # training seed; also the data seed unless data_seed is set
+data_seed: null              # seed for the event shuffle and the train/val/test split. null: seed
+
+# ---------------- tracking (MLflow) ----------------
+mlflow: true                 # log this training to MLflow (options, curves per epoch, results)
+mlflow_uri: null             # null: $MLFLOW_TRACKING_URI, else file:/n/holystore01/LABS/iaifi_lab/Lab/phlab-l1nntau/mlruns
+mlflow_experiment: null      # null: the model folder name (e.g. study1)
+
+# ---------------- model and inputs ----------------
+model_fn: deepset            # plain_dense_network | plain_dense_network_firmware | deepset |
+                             # cnn_jet | cnn_features | deepset_cnn_jet | deepset_cnn_features
+extra_inputs: none           # Layer-2 fields by index, e.g. "[0-5]" or [0, 1, 5]:
+                             #   0 z0, 1 dxy, 2 track quality, 3 PUPPI weight, 4 e/gamma ID, 5 charge
+unassigned_inputs: none      # Layer-1-only fields by index:
+                             #   0-1 track x,y; 2-4 track MVAs; 5-6 calo eta,phi; 7 chi2; 8 nStubs; 9 nPar; 10 H/E; 11 cluster pT
+split_bits: true             # track quality -> 3 bits, e/gamma ID -> 6 bits (+ endcap flag)
+quantize_w_act: true         # 9-bit weights and activations (always on for the firmware baseline)
+firmware_io_precision: false # inputs / outputs in the firmware's number formats (always on for the firmware baseline)
+jet_grid: 8                  # cnn_jet / deepset_cnn_jet: cells per side of the eta-phi image
+mask_empty: true             # deep sets: skip empty particle slots in the average
+add_count: true              # deep sets: add the number of real particles
+input_norm: false            # firmware baseline only: normalization layer on the raw inputs (no longer the deployed network).
+                             #   The other models always normalize (plain_dense_network: StandardScaler; deep sets / CNNs: layer)
+
+# ---------------- pT regression and pruning ----------------
+pt_regress: null             # pT-correction output. null: on for the firmware baseline, off otherwise
+gamma: null                  # ID-loss weight (pT loss gets 1 - gamma). null: 0.3 firmware baseline, 0.7 otherwise
+prune_sparsity: null         # fraction of weights set to zero. null: 0.6 firmware baseline, 0 otherwise
+pt_train_fakes: false        # also train the pT head on MinBias + QCD with target ratio 1 (slide 7 fix)
+
+# ---------------- cuts, split and weights ----------------
+train_frac: 0.56
+val_frac: 0.14
+test_frac: 0.30
+pt_cut: 10.0                 # raw L1 tau pT > pt_cut (GeV)
+pt_max: 9999.0
+eta_min: 0.0                 # |eta| >= eta_min
+eta_max: 3.0                 # |eta| <  eta_max
+pt_norm: false               # divide particle pT and cluster pT by the tau's L1 pT
+pt_weighting: none           # none (all weights 1) | class (sig/bkg balance only) | balance (sig = bkg per pT bin) | flat (+ all pT bins equal)
+
+# ---------------- training ----------------
+load: false                  # continue training model_out; saved as <name>_cont.h5
+batch_size: null             # null: 256 firmware baseline, 100 otherwise
+epochs: null                 # null: 20 firmware baseline, 45 otherwise
+learning_rate: 0.0009        # starting learning rate; x lr_factor after 5 epochs without improvement, down to min_lr
+min_lr: 5.0e-07              # lowest learning rate the scheduler can reach
+lr_factor: 0.7               # each reduction: new learning rate = lr_factor x old one
+optimizer: adam              # adam | adamw | sgd (momentum 0.9)
+weight_decay: null           # adamw only. null: 0.004
+
+# ---------------- regularization ----------------
+l1_reg: 0.0                  # L1 penalty on the weights of every Dense / Conv layer (0 = off)
+l2_reg: 0.0                  # L2 penalty on the weights of every Dense / Conv layer (0 = off)
+dropout: 0.0                 # dropout after the hidden Dense layers (0 = off)

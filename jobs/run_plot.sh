@@ -30,4 +30,4 @@ if [ "$CONDA_DEFAULT_ENV" != "$ENV_NAME" ]; then module load python; source acti
 export TF_CPP_MIN_LOG_LEVEL=2
 
 cd "$REPO_DIR/merged_training"
-python plot.py --data_dir "$DATA_DIR" --plot_dir "$OUT" --models "${MODELS[@]}" --labels "${LABELS[@]}" "$@"
+python plot.py --plot_dir "$OUT" --models "${MODELS[@]}" --labels "${LABELS[@]}" "$@"   # data files / cuts come from the first model

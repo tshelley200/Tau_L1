@@ -1,17 +1,21 @@
 # One training per line:   <name>   <training.py options>
 #   - <name> must be unique: the model is saved as $MODEL_DIR/<name>.h5 and the log as logs/<name>...
-#   - --data_dir and --model_out are added automatically (from jobs/settings.sh); don't put them here
+#   - the sample folders and --model_out are added automatically (from jobs/settings.sh); don't put them here
+#   - index lists go in quotes: --extra_inputs "[0-3,5]"; event counts: --n_sig_events 200000 (default all)
 #   - everything after a '#' is ignored; empty lines are ignored
 #   - all options: python merged_training/training.py -h   (or see the README)
 
-# --- firmware model (what runs in the trigger today), all |eta| < 2.5, with pT correction ---
-firmware_all_ptreg     --model_fn quantized_merged_model --eta_min 0 --pt_regress
+# --- baseline: the network in the firmware today (deployed training recipe: gamma 0.3, 60% pruning, 20 epochs) ---
+firmware_baseline       --model_fn plain_dense_network_firmware
 
-# --- deep sets ---
-ds_endcap_hgcal        --eta_min 1.5 --hgcal_extra                          # endcap only, HGCal shower features
-ds_barrel_calo         --eta_min 0 --eta_max 1.5 --calo_extra               # barrel only, ECal+HCal cells
-ds_all_calo_hgcal      --eta_min 0 --calo_extra --hgcal_extra --pt_regress  # one model for all |eta|
+# --- deep sets: m_inputs only, then + Layer-2 fields, then + Layer-1-only fields ---
+deepset_m               --model_fn deepset --pt_regress
+deepset_m_extra         --model_fn deepset --pt_regress --extra_inputs "[0-5]"
+deepset_m_extra_unas    --model_fn deepset --pt_regress --extra_inputs "[0-5]" --unassigned_inputs "[0-11]"
 
-# --- deep set + CNN on a calo image ---
-dscnn_barrel_ecal      --model_fn deepset_cnn --eta_min 0 --eta_max 1.5 --image ecal
-dscnn_all_hcal         --model_fn deepset_cnn --eta_min 0 --hgcal_extra --image hcal
+# --- same inputs with firmware-precision inputs/outputs ---
+deepset_m_extra_fwio    --model_fn deepset --pt_regress --extra_inputs "[0-5]" --firmware_io_precision
+
+# --- CNNs on the eta-phi jet image ---
+cnn_jet_m_extra         --model_fn cnn_jet --pt_regress --extra_inputs "[0-5]"
+dscnn_jet_m_extra       --model_fn deepset_cnn_jet --pt_regress --extra_inputs "[0-5]"
