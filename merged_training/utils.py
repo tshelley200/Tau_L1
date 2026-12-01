@@ -48,7 +48,7 @@ mpl.rcParams['lines.linewidth'] = 5
 # ==================== CONSTANTS ====================
 TREE        = "ntuplePupSingle/tree"  # one row per L1 tau candidate (+ rows for unmatched gen taus, which the pT cut removes)
 EVT_TREE    = "ntuple/tree"           # one row per gen object; contains EVERY processed event (used for the trigger rate)
-N_PARTS     = 10                      # particles per tau candidate
+N_PARTS     = 10                      # particles per tau candidate (default; --n_particles changes it, max = what the ntuples store)
 N_BASE      = 8                       # m_inputs features per particle
 BARREL_ETA  = 1.5                     # |eta| < 1.5 = barrel (only used for the e/gamma region flag and the per-region plots)
 TAU_ETA_MAX = 2.5                     # tracker acceptance (the training default eta_max is 3.0)
@@ -86,9 +86,11 @@ Z0_LSB, DXYSQRT_LSB, PUPPIW_LSB = 0.05, 1/64, 1/256                        # z0 
 
 # --- models ---
 ALL_MODELS      = ["plain_dense_network", "plain_dense_network_firmware", "deepset",
-                   "cnn_jet", "cnn_features", "deepset_cnn_jet", "deepset_cnn_features"]
+                   "cnn_jet", "cnn_features", "deepset_cnn_jet", "deepset_cnn_features",
+                   "transformer", "transformer_cnn_features"]
 FIRMWARE_MODEL  = "plain_dense_network_firmware"
 DEEPSET_MODELS  = ["deepset", "deepset_cnn_jet", "deepset_cnn_features"]   # use the (masked) particle average
+TRANSFORMER_MODELS = ["transformer", "transformer_cnn_features"]          # self-attention over the particles
 FLAT_MODELS     = ["plain_dense_network", FIRMWARE_MODEL]                  # take a flattened (10*F,) input
 # deployed-model training recipe (merged_training/training.ipynb + HLS_IP/convert.py: quantized_merged_pruned_gamma30.h5)
 FIRMWARE_RECIPE = {"gamma": 0.3, "prune_sparsity": 0.6, "batch_size": 256, "epochs": 20}
@@ -167,6 +169,7 @@ def normalize_data_cfg(cfg):
     for s in ["sig", "bkg", "qcd"]:
         cfg.setdefault("n_%s_events" % s, "all")
     cfg.setdefault("data_seed", None)
+    cfg.setdefault("n_particles", N_PARTS)   # configs from before --n_particles: 10
     return cfg
 
 
@@ -206,22 +209,70 @@ def fw_outputs(id_score, pt_factor, reco_pt):
 
 
 # ==================== DATA LOADING ====================
-def load_files(files, file_offset=0):
-    """Read the training tree from a list of files -> dict of per-row arrays (no cuts)."""
+# firmware input formats (correlator taus/nn/firmware: tau_nn.cpp packInputs, tau_types.h):
+#   pT:         l1ct::pt_t, 0.25 GeV steps (rounded down) -> input_t ap_fixed<16,10> (wraps above 512 GeV)
+#   dEta, dPhi: integer units of pi/720 x ETAPHI_LSB (ap_fixed<18,1>) -> tau_etaphi_t ap_fixed<10,4,AP_TRN,AP_SAT>
+ETAPHI_LSB_FX = np.floor(np.pi / 720. * 2 ** 17) / 2 ** 17
+
+
+def quantize_particles(P):
+    """Float particle inputs (part_inputs: pT, dEta, dPhi, 5 one-hot flags) -> the values the NN input m_inputs holds."""
+    Q = np.array(P, dtype=np.float64, copy=True)
+    pt = np.clip(np.floor(P[..., 0] / 0.25) * 0.25, 0., 4095.75)          # l1ct::pt_t
+    Q[..., 0] = (pt + 512.) % 1024. - 512.     # input_t ap_fixed<16,10> wraps (AP_WRAP): pT >= 512 GeV turns negative,
+                                               # exactly as in m_inputs (and the firmware / CMSSW emulator)
+    for j in (1, 2):
+        units = np.round(P[..., j] / (np.pi / 720.))                    # integer eta / phi units
+        Q[..., j] = np.clip(np.floor(units * ETAPHI_LSB_FX * 64.) / 64., -8., 8. - 1. / 64.)
+    Q[P[..., 0] == 0] = 0.                                               # empty slot: all zero, as in the firmware
+    return Q.astype(np.float32)
+
+
+def load_files(files, file_offset=0, n_particles=None):
+    """Read the training tree from a list of files -> dict of per-row arrays (no cuts).
+    n_particles: keep the first (highest-pT) n particles per candidate; None = the NN input m_inputs (10).
+    Up to 10: m_inputs (quantized, bit-exact NN inputs). More than 10: needs part_inputs[16][8] (floats): every slot
+    is quantized with the firmware formulas (quantize_particles), and slots 0-9 are then taken from m_inputs itself
+    (the check of how well the two agree is printed). extra_inputs / unassigned_inputs: the first n slots (slot k is
+    the same particle in every array)."""
     cols = {k: [] for k in ["X", "extra", "unassigned", "pt", "ptcorr", "cmssw_score", "eta", "gen_pt", "gen_eta", "gendr",
+                            "gen_charge", "n_real",
                             "event_id"]}
     for i, path in enumerate(files):
         tree = uproot.open(path)[TREE]
         keys = set(tree.keys())
         need = ["m_inputs", "extra_inputs", "unassigned_inputs"]
         if any(k not in keys for k in need):
-            raise ValueError("%s doesn't have the new branch layout (m_inputs, extra_inputs[10][6], unassigned_inputs[10][12])" % path)
+            raise ValueError("%s doesn't have the new branch layout (m_inputs, extra_inputs[N][6], unassigned_inputs[N][12])" % path)
         a = tree.arrays(["run", "lumi", "event", "pt", "eta", "genpt1", "gendr1"] + need +
-                        [b for b in ["ptcorr", "chargedIso", "geneta1"] if b in keys], library="np")
+                        [b for b in ["ptcorr", "chargedIso", "geneta1", "genpdgid1", "part_inputs"] if b in keys], library="np")
         n = len(a["pt"])
-        cols["X"].append(a["m_inputs"].reshape(n, N_PARTS, N_BASE).astype(np.float32))
-        cols["extra"].append(a["extra_inputs"].reshape(n, N_PARTS, len(extra_feat_names)).astype(np.float32))
-        cols["unassigned"].append(a["unassigned_inputs"].reshape(n, N_PARTS, len(unassigned_feat_names)).astype(np.float32))
+        per = lambda b, w: a[b].reshape(n, -1).shape[1] // w             # particles stored in branch b
+        n_m, n_ex, n_un = per("m_inputs", N_BASE), per("extra_inputs", len(extra_feat_names)), per("unassigned_inputs", len(unassigned_feat_names))
+        n_part = per("part_inputs", N_BASE) if "part_inputs" in a else 0
+        k = n_m if n_particles is None else int(n_particles)
+        avail = min(max(n_m, n_part), n_ex, n_un)
+        if k > avail:
+            raise ValueError("--n_particles %i, but %s stores only %i particles per candidate (m_inputs %i, part_inputs %i, "
+                             "extra %i, unassigned %i)" % (k, path, avail, n_m, n_part, n_ex, n_un))
+        m_in = a["m_inputs"].reshape(n, n_m, N_BASE).astype(np.float32)
+        if k <= n_m:
+            X = m_in[:, :k]
+        else:                                                              # more than the NN's 10: from part_inputs
+            P = a["part_inputs"].reshape(n, n_part, N_BASE)
+            X = quantize_particles(P[:, :k])
+            q10 = X[:, :n_m]
+            same = np.isclose(q10, m_in, atol=1e-6)
+            print("  %s: %i particles from part_inputs, quantized; slots 0-%i vs m_inputs: %.2f%% of values identical "
+                  "(pT %.2f%%, dEta %.2f%%, dPhi %.2f%%; max |diff| %.4g) -> slots 0-%i taken from m_inputs"
+                  % (os.path.basename(path), k, n_m - 1, 100 * same.mean(), 100 * same[..., 0].mean(), 100 * same[..., 1].mean(),
+                     100 * same[..., 2].mean(), np.abs(q10 - m_in).max(), n_m - 1))
+            X[:, :n_m] = m_in
+        all_parts = a["part_inputs"].reshape(n, n_part, N_BASE) if n_part else m_in
+        cols["n_real"].append((all_parts[:, :, 0] != 0).sum(axis=1).astype(np.int16))   # every stored particle
+        cols["X"].append(X.astype(np.float32))
+        cols["extra"].append(a["extra_inputs"].reshape(n, n_ex, len(extra_feat_names))[:, :k].astype(np.float32))
+        cols["unassigned"].append(a["unassigned_inputs"].reshape(n, n_un, len(unassigned_feat_names))[:, :k].astype(np.float32))
         cols["pt"].append(a["pt"].astype(np.float32))                      # raw core pT (no NN correction)
         cols["ptcorr"].append(a["ptcorr"].astype(np.float32) if "ptcorr" in a else np.full(n, np.nan, np.float32))
         cols["cmssw_score"].append(a["chargedIso"].astype(np.float32) if "chargedIso" in a else np.full(n, np.nan, np.float32))
@@ -229,6 +280,9 @@ def load_files(files, file_offset=0):
         cols["gen_pt"].append(a["genpt1"].astype(np.float32))
         cols["gen_eta"].append(a["geneta1"].astype(np.float32) if "geneta1" in a else np.full(n, np.nan, np.float32))
         cols["gendr"].append(a["gendr1"].astype(np.float32))
+        # true tau charge (charge head target): tau- has pdgId +15 -> charge = -sign(pdgId); nan without the branch
+        cols["gen_charge"].append(-np.sign(a["genpdgid1"]).astype(np.float32) if "genpdgid1" in a
+                                  else np.full(n, np.nan, np.float32))
         # event key = (file, run, lumi, event): unique even if two files reuse event numbers
         cols["event_id"].append(np.stack([np.full(n, file_offset + i), a["run"], a["lumi"], a["event"]], axis=1).astype(np.uint64))
     d = {k: np.concatenate(v) for k, v in cols.items()}
@@ -302,6 +356,15 @@ def in_split(u, split, cfg):
     return (u >= lo) & (u < hi)
 
 
+def qcd_part(u, split, cfg):
+    """QCD rows used in this split. Default: all QCD in training. With qcd_in_val: QCD events are split
+    train / val only (val = a qcd_val_frac share, by event), never test (plots use MinBias for the rate)."""
+    if not cfg.get("qcd_in_val", False):
+        return np.full(len(u), split == "train")
+    f = cfg.get("qcd_val_frac", 0.2)
+    return {"train": u >= f, "val": u < f, "test": np.zeros(len(u), bool)}[split]
+
+
 def select_mask(d, is_sig, pt_cut, pt_max, eta_min, eta_max):
     """Cuts on the raw L1 tau pT / |eta|; signal must also match a gen tau within dR < 0.4."""
     aeta = np.abs(d["eta"])
@@ -317,20 +380,22 @@ def create_train_test_data(cfg, split="train", files=None):
     'val' / 'test' -> that part of signal & MinBias (QCD is used for training only).
     out["event_counts"][sample] = (events chosen, events in the files): plot.py scales the MinBias rate with it."""
     cfg = normalize_data_cfg(cfg)
-    samples = [("sig", 1.), ("bkg", 0.)] + ([("qcd", 0.)] if split == "train" else [])
+    qcd_val = cfg.get("qcd_in_val", False)   # QCD also in validation (split train / val only, no test)
+    samples = [("sig", 1.), ("bkg", 0.)] + ([("qcd", 0.)] if split == "train" or (split == "val" and qcd_val) else [])
     files = files or resolve_files(cfg, samples=[s for s, _ in samples])
-    keys = ["X", "extra", "unassigned", "pt", "ptcorr", "cmssw_score", "eta", "gen_pt", "gen_eta", "event_id"]
+    keys = ["X", "extra", "unassigned", "pt", "ptcorr", "cmssw_score", "eta", "gen_pt", "gen_eta", "gen_charge",
+            "n_real", "event_id"]
     parts = {k: [] for k in keys + ["label", "sample"]}
     counts = {}
     for code, (name, label) in enumerate(samples):
-        d = load_files(files[name], file_offset=SAMPLE_OFFSET[name])
+        d = load_files(files[name], file_offset=SAMPLE_OFFSET[name], n_particles=cfg["n_particles"])
         chosen, u, n_ev, n_chosen = pick_events(d["event_id"], name, cfg)
         counts[name] = (n_chosen, n_ev)
-        use = chosen if name == "qcd" else chosen & in_split(u, split, cfg)
+        use = (chosen & qcd_part(u, split, cfg)) if name == "qcd" else chosen & in_split(u, split, cfg)
         sel = select_mask(d, name == "sig", cfg["pt_cut"], cfg["pt_max"], cfg["eta_min"], cfg["eta_max"])
         keep = use & sel
-        print("  %s (%s split): %i of %i events used, %i rows in split, %i pass cuts"
-              % (name, split, n_chosen, n_ev, use.sum(), keep.sum()))
+        print("  %s (%s split): %i of %i events used, %i rows in split, %i pass cuts; %.1f%% of those have < 10 particles"
+              % (name, split, n_chosen, n_ev, use.sum(), keep.sum(), 100 * np.mean(d["n_real"][keep] < 10) if keep.any() else 0))
         for k in keys:
             parts[k].append(d[k][keep])
         parts["label"].append(np.full(keep.sum(), label, np.float32))
@@ -394,7 +459,7 @@ def data_summary(cfg):
         d = {k: np.concatenate(v) for k, v in cols.items()}
         chosen, u, n_ev, n_chosen = pick_events(d["event_id"], s, cfg)
         cuts = chosen & select_mask(d, s == "sig", cfg["pt_cut"], cfg["pt_max"], cfg["eta_min"], cfg["eta_max"])
-        per = {sp: int((cuts & (in_split(u, sp, cfg) if s != "qcd" else (sp == "train"))).sum()) for sp in ["train", "val", "test"]}
+        per = {sp: int((cuts & (in_split(u, sp, cfg) if s != "qcd" else qcd_part(u, sp, cfg))).sum()) for sp in ["train", "val", "test"]}
         rows.append(dict(sample=SAMPLE_NAMES[s], folders=len(sample_dirs(cfg, s)), files=len(files[s]),
                          processed_events=count_events(files[s]), events_in_tree=n_ev, events_used=n_chosen,
                          candidates=int(chosen.sum()), pass_cuts=int(cuts.sum()), **per))
@@ -406,6 +471,8 @@ def particle_features(d, cfg):
     """Per-particle inputs (N, 10, F) + their names: m_inputs [+ selected extra_inputs] [+ selected unassigned_inputs].
     split_bits: track quality -> 3 bits, e/gamma ID -> 6 bits + a region flag (particle in the endcap).
     firmware_io_precision: extra fields in their PUPPI-word form, then every input rounded to input_t = ap_fixed<16,10>."""
+    n_p = cfg.get("n_particles", N_PARTS)   # this model's particles (the data may hold more: plot.py loads the most any model uses)
+    d = dict(d, X=d["X"][:, :n_p], extra=d["extra"][:, :n_p], unassigned=d["unassigned"][:, :n_p])
     X = d["X"].copy()
     names = list(feat_names)
     real = X[:, :, 0] > 0
@@ -458,7 +525,7 @@ def jet_image(F, names, grid):
     ip = np.clip(np.floor((F[:, :, 2] + CONE_DR) / cell), 0, grid - 1).astype(np.int64)
     real = F[:, :, 0] != 0
     rows = np.arange(n)
-    for k in reversed(range(N_PARTS)):  # lowest pT first, so the highest-pT particle is written last
+    for k in reversed(range(F.shape[1])):  # lowest pT first, so the highest-pT particle is written last
         r = rows[real[:, k]]
         vals = F[r, k][:, ch_idx]
         for c in range(n_sum):
@@ -474,18 +541,19 @@ def build_inputs(d, cfg):
     m = cfg["model_fn"]
     if m in FLAT_MODELS:
         return F.reshape(F.shape[0], -1)                      # (N, 10*F), particle by particle (firmware order)
-    if m == "deepset":
+    if m in ("deepset", "transformer"):
         return F                                              # (N, 10, F)
     img = jet_image(F, None, cfg["jet_grid"]) if m.endswith("_jet") else F[:, None, :, :]  # (N, C, g, g) or (N, 1, 10, F)
-    if m.startswith("deepset_cnn"):
+    if m.startswith(("deepset_cnn", "transformer_cnn")):
         return [F, img]                                       # particles + image
     return img
 
 
 def describe_inputs(cfg):
     """Feature names per particle (and image channels for cnn_jet models), for the log / README."""
-    dummy = {"X": np.zeros((1, N_PARTS, N_BASE), np.float32), "extra": np.zeros((1, N_PARTS, 6), np.float32),
-             "unassigned": np.zeros((1, N_PARTS, 12), np.float32), "eta": np.zeros(1, np.float32), "reco_pt": np.ones(1, np.float32)}
+    n_p = cfg.get("n_particles", N_PARTS)
+    dummy = {"X": np.zeros((1, n_p, N_BASE), np.float32), "extra": np.zeros((1, n_p, 6), np.float32),
+             "unassigned": np.zeros((1, n_p, 12), np.float32), "eta": np.zeros(1, np.float32), "reco_pt": np.ones(1, np.float32)}
     _, names = particle_features(dummy, cfg)
     return names
 
@@ -494,6 +562,26 @@ def check_config(cfg):
     """Errors for setups that can't work; the firmware baseline must stay the deployed network."""
     if cfg["eta_min"] >= cfg["eta_max"]:
         raise ValueError("eta_min must be smaller than eta_max")
+    if cfg.get("quantize_dense_out") and not cfg["quantize_w_act"]:
+        raise ValueError("--quantize_dense_out rounds like the firmware, which only makes sense with --quantize_w_act")
+    if (cfg.get("tf_softmax", "exact") != "exact" or cfg.get("tf_norm", "none") != "none") and \
+            cfg["model_fn"] not in TRANSFORMER_MODELS:
+        print("NOTE: --tf_softmax / --tf_norm only change transformer models; ignored for %s" % cfg["model_fn"])
+    parse_fixed(cfg.get("tf_softmax_exp_table", "18,5")); parse_fixed(cfg.get("tf_softmax_inv_table", "18,8"))
+    lam = cfg.get("charge_lambda", 0.) or 0.
+    if cfg.get("charge_head"):
+        if cfg["model_fn"] in FLAT_MODELS:
+            raise ValueError("--charge_head needs a model with the shared heads (deep sets, CNNs, transformers), not %s"
+                             % cfg["model_fn"])
+        if not 0 <= lam < 1 or (cfg["pt_regress"] and cfg["gamma"] + lam > 1):
+            raise ValueError("--charge_lambda must be in [0, 1) and gamma + charge_lambda <= 1 (pT weight = 1 - gamma - lambda)")
+        if lam == 0:
+            print("NOTE: --charge_head with --charge_lambda 0: the charge head is built but not trained")
+    elif lam:
+        raise ValueError("--charge_lambda needs --charge_head")
+    if cfg["model_fn"] == FIRMWARE_MODEL and cfg.get("n_particles", N_PARTS) != N_PARTS:
+        raise ValueError("%s is the deployed firmware network, which takes %i particles: remove --n_particles"
+                         % (FIRMWARE_MODEL, N_PARTS))
     if cfg["model_fn"] == FIRMWARE_MODEL:
         bad = [k for k in ["extra_inputs", "unassigned_inputs"] if cfg[k]] + \
               [k for k in ["firmware_io_precision"] if cfg[k]] + (["no-quantize_w_act"] if not cfg["quantize_w_act"] else []) + \
@@ -522,21 +610,41 @@ def load_config(model_path):
         return json.load(f)
 
 
-def split_outputs(preds):
-    """Model output -> (ID score (N,), pT factor (N,) or None)."""
-    if isinstance(preds, list):
+def output_index(names, key):
+    """Position of the output whose name contains key (pt_output / charge_output), None if absent.
+    (Matched by name: pruning prefixes the layer names, and models may have an ID, pT and charge output.)"""
+    hits = [i for i, n in enumerate(names or []) if key in n.lower()]
+    return hits[0] if hits else None
+
+
+def split_outputs(preds, names=None):
+    """Model output -> (ID score (N,), pT factor (N,) or None). names = model.output_names (the ID output is first).
+    Without names (old callers): a 2-output model is read as [ID, pT]."""
+    if not isinstance(preds, list):
+        return preds.ravel(), None
+    if names is None:
         return preds[0].ravel(), preds[1].ravel()
-    return preds.ravel(), None
+    i_pt = output_index(names, "pt_output")
+    return preds[0].ravel(), (preds[i_pt].ravel() if i_pt is not None else None)
 
 
-def predict_model(model, X, cfg, reco_pt, batch_size=1024):
+def split_charge(preds, names):
+    """Charge output (probability that the tau is positive) or None if the model has no charge head."""
+    i = output_index(names, "charge_output") if isinstance(preds, list) else None
+    return preds[i].ravel() if i is not None else None
+
+
+def predict_model(model, X, cfg, reco_pt, batch_size=1024, return_charge=False):
     """Run a model; returns (ID score, pT factor or None, corrected pT or None), in firmware precision if the
-    model was trained with --firmware_io_precision (always for the firmware baseline)."""
-    id_score, pt_factor = split_outputs(model.predict(X, batch_size=batch_size, verbose=0))
+    model was trained with --firmware_io_precision (always for the firmware baseline).
+    return_charge: also the charge-head output (probability of a positive tau; None without --charge_head)."""
+    preds = model.predict(X, batch_size=batch_size, verbose=0)
+    id_score, pt_factor = split_outputs(preds, model.output_names)
     if cfg["firmware_io_precision"] or cfg["model_fn"] == FIRMWARE_MODEL:
-        return fw_outputs(id_score, pt_factor, reco_pt)
-    corr = reco_pt * pt_factor if pt_factor is not None else None
-    return id_score, pt_factor, corr
+        out = fw_outputs(id_score, pt_factor, reco_pt)
+    else:
+        out = (id_score, pt_factor, reco_pt * pt_factor if pt_factor is not None else None)
+    return out + (split_charge(preds, model.output_names),) if return_charge else out
 
 
 # ==================== MODEL BUILDING BLOCKS ====================
@@ -545,11 +653,54 @@ def regularizer(l1=0., l2=0.):
     return tf.keras.regularizers.L1L2(l1=l1, l2=l2) if (l1 or l2) else None
 
 
+# Firmware-emulation switches for the model being built (set by build_model from the config; read by Layers):
+#   quantize_dense_out: round every hidden Dense / Conv output to the firmware's layer type ap_fixed<16,6> (layerN_t)
+#   sigmoid_table:      ID score through the firmware's 1024-entry sigmoid lookup table (TableSigmoid)
+FW_EMULATION = {"quantize_dense_out": False, "sigmoid_table": False}
+# extra outputs of the model being built (set by build_model): charge_head = a third head for the tau charge
+MODEL_OPTIONS = {"charge_head": False}
+
+
+def straight_through(exact, emulated):
+    """Forward pass: the emulated (firmware) value. Backward pass: the gradient of the exact function."""
+    return exact + tf.stop_gradient(emulated - exact)
+
+
+def fixed_point(x, width, integer, mode="rnd"):
+    """Round x to ap_fixed<width, integer> (integer bits include the sign), saturating at its range.
+    mode: 'rnd' = round to nearest (AP_RND), 'trn' = round down (AP_TRN, the ap_fixed default)."""
+    step = 2. ** (integer - width)
+    lo, hi = -2. ** (integer - 1), 2. ** (integer - 1) - step
+    y = tf.round(x / step) if mode == "rnd" else tf.floor(x / step)
+    return tf.clip_by_value(y * step, lo, hi)
+
+
+@tf.keras.utils.register_keras_serializable(package="L1NNTau")
+class TableSigmoid(tf.keras.layers.Layer):
+    """Sigmoid as the firmware computes it (hls4ml nnet::sigmoid, 1024-entry table over [-8, 8)):
+      x rounded down to the Dense output type ap_fixed<16,6>; index = trunc(x * 64) + 512, clamped to [0, 1023];
+      score = table[index] = sigmoid((index - 512) / 64) rounded down to 1/1024 steps (ap_fixed<18,8> table, result_t).
+    Follows official hls4ml: logits below -8 give table[0] ~ 0. (The copy of nnet_activation.h in the tau firmware
+    has an unsigned index without the < 0 check, so there logits below -8 wrap to table[1023] ~ 1.)
+    Gradients: those of the exact sigmoid (straight-through)."""
+    def call(self, x):
+        exact = tf.sigmoid(x)
+        xq = fixed_point(x, 16, 6, "trn")
+        idx = tf.clip_by_value(tf.cast(xq * 64., tf.int32) + 512, 0, 1023)       # int cast truncates toward zero, as C++
+        table = tf.floor(tf.sigmoid((tf.cast(idx, x.dtype) - 512.) / 64.) * 1024.) / 1024.
+        return straight_through(exact, table)
+
+
 class Layers:
     """Dense / conv / ReLU layers, 9-bit quantized (QKeras) or plain float, with the same names either way.
-    reg: weight regularizer for every Dense / Conv layer (see regularizer); dropout: rate used by drop()."""
+    reg: weight regularizer for every Dense / Conv layer (see regularizer); dropout: rate used by drop().
+    FW_EMULATION['quantize_dense_out'] (quantized models): every hidden Dense / Conv output is rounded to
+    ap_fixed<16,6>, the firmware's layer type, before its ReLU (QKeras rounds to nearest; the firmware rounds down:
+    at most 1/1024 apart). Output layers (wide=True) are not rounded here: predict_model does that."""
     def __init__(self, quantize, bits=9, bits_int=2, alpha_val=1, reg=None, dropout=0.):
         self.q, self.bits, self.reg, self.dropout = quantize, bits, reg, dropout
+        self.dense_out = quantize and FW_EMULATION["quantize_dense_out"]
+        self.sig_table = FW_EMULATION["sigmoid_table"]
         self.common = {'kernel_quantizer': quantized_bits(bits, bits_int, alpha=alpha_val),
                        'bias_quantizer': quantized_bits(bits, bits_int, alpha=alpha_val),
                        'kernel_initializer': 'lecun_uniform', 'kernel_regularizer': reg}
@@ -557,10 +708,20 @@ class Layers:
                       'bias_quantizer': quantized_bits(16, 6, alpha=alpha_val),
                       'kernel_initializer': 'lecun_uniform', 'kernel_regularizer': reg}
 
-    def dense(self, units, name, wide=False):
+    def _out(self, layer, name, round_out=True):
+        """layer, followed by rounding to ap_fixed<16,6> if --quantize_dense_out (and round_out)."""
+        if not (self.dense_out and round_out):
+            return layer
+        return lambda t: QActivation(activation='quantized_bits(16,6,alpha=1)', name=name + '_out')(layer(t))
+
+    def dense(self, units, name, wide=False, round_out=True):
         if self.q:
-            return QDense(units, name=name, **(self.out16 if wide else self.common))
+            return self._out(QDense(units, name=name, **(self.out16 if wide else self.common)), name, round_out and not wide)
         return Dense(units, name=name, kernel_initializer='lecun_uniform', kernel_regularizer=self.reg)
+
+    def sigmoid(self, name):
+        """ID-score sigmoid: exact, or the firmware's lookup table (--sigmoid_table)."""
+        return TableSigmoid(name=name) if self.sig_table else Activation('sigmoid', name=name)
 
     def drop(self, x):
         """Dropout (training only; does nothing at inference) if a rate is set."""
@@ -571,12 +732,13 @@ class Layers:
 
     def conv1d(self, filters, name):
         if self.q:
-            return QConv1D(filters=filters, kernel_size=1, name=name, **self.common)
+            return self._out(QConv1D(filters=filters, kernel_size=1, name=name, **self.common), name)
         return Conv1D(filters=filters, kernel_size=1, name=name, kernel_initializer='lecun_uniform', kernel_regularizer=self.reg)
 
     def conv2d(self, filters, strides, name):
         kw = dict(filters=filters, kernel_size=3, strides=strides, padding='same', data_format='channels_first', name=name)
-        return QConv2D(**kw, **self.common) if self.q else Conv2D(**kw, kernel_initializer='lecun_uniform', kernel_regularizer=self.reg)
+        return self._out(QConv2D(**kw, **self.common), name) if self.q else \
+            Conv2D(**kw, kernel_initializer='lecun_uniform', kernel_regularizer=self.reg)
 
     def pool_precision(self, x, name):
         # Linear activation to change HLS bitwidth to fix overflow in AveragePooling (quantized models only)
@@ -587,7 +749,7 @@ class Layers:
 class MaskedAverage(tf.keras.layers.Layer):
     """Deep-set average over particles that SKIPS empty slots (particle pT == 0 in the raw input, as in the firmware).
     Inputs: [per-particle features (N, 10, C), raw model input (N, 10, F)] -> (N, C), or (N, C+1) with add_count
-    (number of real particles / 10: the masked average alone no longer tells the network how many particles there are).
+    (number of real particles / particles per candidate: the masked average alone no longer tells the network how many particles there are).
     Not an hls4ml layer: use --no-mask_empty if a deep set ever needs converting."""
     def __init__(self, add_count=True, **kwargs):
         super().__init__(**kwargs)
@@ -599,24 +761,123 @@ class MaskedAverage(tf.keras.layers.Layer):
         count = tf.reduce_sum(mask, axis=1)
         mean = tf.reduce_sum(feats * mask, axis=1) / tf.maximum(count, 1.)
         if self.add_count:
-            return tf.concat([mean, count / float(N_PARTS)], axis=-1)
+            return tf.concat([mean, count / tf.cast(tf.shape(raw)[1], feats.dtype)], axis=-1)   # / particles per candidate
         return mean
 
     def get_config(self):
         return {**super().get_config(), "add_count": self.add_count}
 
 
+@tf.keras.utils.register_keras_serializable(package="L1NNTau")
+class QSelfAttention(tf.keras.layers.Layer):
+    """Multi-head self-attention over the particles, built from the same quantized pieces as the rest of the network:
+      Q, K, V and output projections: Dense layers with 9-bit weights (like every other Dense layer);
+      the two products of layer outputs (Q.K^T and scores.V) and the softmax output: rounded to fixed point
+      (prod_bits, prod_int), as the firmware would store them.
+    softmax: 'exact', or 'table' = hls4ml's 'stable' lookup-table softmax (see table_softmax): exp table of
+      table_size entries in exp_table = (width, integer) precision, 1/sum table in inv_table precision.
+    dense_out: also round the Q, K, V and output projections to ap_fixed<16,6> (--quantize_dense_out).
+    Empty particle slots (raw pT == 0) get no attention, and their outputs are set to 0.
+    Inputs: [per-particle vectors (N, P, dim), raw model input (N, P, F)] -> (N, P, dim).
+    Not an hls4ml layer (export needs hls4ml's own attention layer or custom HLS)."""
+    def __init__(self, dim, heads, quantize=True, bits=9, bits_int=2, prod_bits=16, prod_int=6, reg=None,
+                 softmax="exact", exp_table=(18, 5), inv_table=(18, 8), table_size=1024, dense_out=False, **kwargs):
+        super().__init__(**kwargs)
+        if softmax not in ("exact", "table"):
+            raise ValueError("--tf_softmax must be exact or table")
+        self.softmax, self.exp_table, self.inv_table = softmax, tuple(exp_table), tuple(inv_table)
+        self.table_size, self.dense_out = int(table_size), bool(dense_out and quantize)
+        if dim % heads:
+            raise ValueError("--tf_dim (%i) must be a multiple of --tf_heads (%i)" % (dim, heads))
+        self.dim, self.heads, self.quantize = dim, heads, quantize
+        self.bits, self.bits_int, self.prod_bits, self.prod_int = bits, bits_int, prod_bits, prod_int
+        self.reg = tf.keras.regularizers.get(reg)
+        if quantize:
+            q = dict(kernel_quantizer=quantized_bits(bits, bits_int, alpha=1), bias_quantizer=quantized_bits(bits, bits_int, alpha=1))
+            mk = lambda n: QDense(dim, name=n, kernel_initializer="lecun_uniform", kernel_regularizer=self.reg, **q)
+            self.q_prod = quantized_bits(prod_bits, prod_int, alpha=1)                   # products: ap_fixed<16,6>
+            self.q_prob = quantized_bits(prod_bits, 0, alpha=1, keep_negative=False)      # softmax output in [0, 1)
+        else:
+            mk = lambda n: Dense(dim, name=n, kernel_initializer="lecun_uniform", kernel_regularizer=self.reg)
+            self.q_prod = self.q_prob = None
+        self.wq, self.wk, self.wv, self.wo = mk("query"), mk("key"), mk("value"), mk("attn_out")
+
+    def _q(self, quantizer, x):
+        return quantizer(x) if quantizer is not None else x
+
+    def _split(self, x):   # (N, P, dim) -> (N, heads, P, dim / heads)
+        n_p = tf.shape(x)[1]
+        return tf.transpose(tf.reshape(x, [-1, n_p, self.heads, self.dim // self.heads]), [0, 2, 1, 3])
+
+    def _proj(self, layer, x):
+        y = layer(x)
+        return self._q(self.q_prod, y) if self.dense_out else y
+
+    def call(self, inputs):
+        x, raw = inputs
+        real = tf.cast(tf.not_equal(raw[:, :, 0], 0.), x.dtype)                      # (N, P): 1 = real particle
+        q, k, v = (self._split(self._proj(w, x)) for w in (self.wq, self.wk, self.wv))
+        scores = self._q(self.q_prod, tf.matmul(q, k, transpose_b=True) / float(np.sqrt(self.dim // self.heads)))
+        key_real = real[:, None, None, :] > 0
+        exact = tf.nn.softmax(tf.where(key_real, scores, -1e4), axis=-1)              # empty slots get no attention
+        if self.softmax == "table":
+            probs = straight_through(exact, table_softmax(scores, key_real, self.prod_bits, self.prod_int,
+                                                          self.exp_table, self.inv_table, self.table_size))
+        else:
+            probs = exact
+        probs = self._q(self.q_prob, probs)
+        out = self._q(self.q_prod, tf.matmul(probs, v))                              # (N, heads, P, dim / heads)
+        out = tf.reshape(tf.transpose(out, [0, 2, 1, 3]), [-1, tf.shape(x)[1], self.dim])
+        return self._proj(self.wo, out) * real[:, :, None]
+
+    def get_config(self):
+        return {**super().get_config(), "dim": self.dim, "heads": self.heads, "quantize": self.quantize, "bits": self.bits,
+                "bits_int": self.bits_int, "prod_bits": self.prod_bits, "prod_int": self.prod_int,
+                "reg": tf.keras.regularizers.serialize(self.reg) if self.reg is not None else None,
+                "softmax": self.softmax, "exp_table": list(self.exp_table), "inv_table": list(self.inv_table),
+                "table_size": self.table_size, "dense_out": self.dense_out}
+
+
+def table_softmax(scores, key_real, in_width, in_int, exp_table=(18, 5), inv_table=(18, 8), table_size=1024):
+    """hls4ml's 'stable' softmax (nnet_activation.h, softmax_stable), step by step:
+      scores are ap_fixed<in_width, in_int>; empty particle slots get the most negative value (exp -> 0)
+      d = score - max(score), rounded + saturated to the same type
+      exp_table[index]: index = top log2(table_size) bits of d, i.e. d rounded DOWN to 2^(in_int - N) steps;
+                        entry = exp(that value) in exp_table precision (rounded, saturated)
+      sum of the looked-up exponentials (exp_table precision)
+      inv_table[index]: index = top N bits of the sum (rounded DOWN to 2^(exp_int - N) steps); entry = 1/that value
+      weight = exp * (1/sum).
+    exp_table (width, integer) sets how finely the SUM is indexed into the 1/x table: hls4ml's default (18, 8) gives
+    0.25 steps (weights can sum to ~1.25); (18, 5) gives 1/32 steps (error ~0.02). Set the same types in the firmware."""
+    n_bits = int(np.ceil(np.log2(table_size)))
+    lo = -2. ** (in_int - 1)
+    s = tf.where(key_real, fixed_point(scores, in_width, in_int, "trn"), lo)
+    d = fixed_point(s - tf.reduce_max(s, axis=-1, keepdims=True), in_width, in_int, "rnd")
+    d_step = 2. ** (in_int - n_bits)
+    e = fixed_point(tf.exp(tf.floor(d / d_step) * d_step), *exp_table, mode="rnd")
+    total = fixed_point(tf.reduce_sum(e, axis=-1, keepdims=True), *exp_table, mode="rnd")
+    s_step = 2. ** (exp_table[1] - n_bits)
+    total_idx = tf.floor(total / s_step) * s_step
+    inv = fixed_point(tf.math.divide_no_nan(1., total_idx), *inv_table, mode="rnd")
+    inv = tf.where(total_idx > 0, inv, 2. ** (inv_table[1] - 1) - 2. ** (inv_table[1] - inv_table[0]))   # 1/0 -> max
+    return e * inv
+
+
 def _heads(L, x, pt_regress, id_units=(32, 16)):
-    """ID head (Dense 32 -> 16 -> 1 -> sigmoid) [+ pT head (Dense 10 -> 1)] on a shared summary x."""
+    """ID head (Dense 32 -> 16 -> 1 -> sigmoid) [+ pT head (Dense 10 -> 1)] [+ charge head (Dense 16 -> 1 -> sigmoid:
+    probability that the tau is positive; with --charge_head)] on a shared summary x. Outputs: ID first."""
     jet_id = x
     for i, u in enumerate(id_units):
         jet_id = L.drop(L.relu('relu_%i_jetID' % (i + 1))(L.dense(u, 'Dense_%i_jetID' % (i + 1))(jet_id)))
-    jet_id = Activation('sigmoid', name='jet_id_output')(L.dense(1, 'Dense_%i_jetID' % (len(id_units) + 1))(jet_id))
-    if not pt_regress:
-        return jet_id
-    pt = L.drop(L.relu('relu_1_pt')(L.dense(10, 'Dense_1_pT')(x)))
-    pt = L.dense(1, 'pT_output', wide=True)(pt)
-    return [jet_id, pt]
+    jet_id = L.sigmoid('jet_id_output')(L.dense(1, 'Dense_%i_jetID' % (len(id_units) + 1), round_out=False)(jet_id))
+    outputs = [jet_id]
+    if pt_regress:
+        pt = L.drop(L.relu('relu_1_pt')(L.dense(10, 'Dense_1_pT')(x)))
+        outputs.append(L.dense(1, 'pT_output', wide=True)(pt))
+    if MODEL_OPTIONS["charge_head"]:
+        ch = L.drop(L.relu('relu_1_charge')(L.dense(16, 'Dense_1_charge')(x)))
+        outputs.append(Activation('sigmoid', name='charge_output')(L.dense(1, 'Dense_2_charge', round_out=False)(ch)))
+    return outputs if len(outputs) > 1 else jet_id
 
 
 def _deepset_branch(L, inputs, mask_empty, add_count, suffix=""):
@@ -628,6 +889,36 @@ def _deepset_branch(L, inputs, mask_empty, add_count, suffix=""):
     if mask_empty:  # average over real particles only [+ particle count]
         return MaskedAverage(add_count=add_count, name='avgpool' + suffix)([x, inputs])
     return GlobalAveragePooling1D(name='avgpool' + suffix)(x)
+
+
+def _transformer_branch(L, inputs, layers=2, dim=32, heads=2, ff=64, norm="none", add_count=True, softmax="exact",
+                        exp_table=(18, 5), inv_table=(18, 8), suffix=""):
+    """Transformer encoder on the particles, then the average over the real particles [+ particle count]:
+      input normalization -> Dense to dim (embedding)
+      -> layers x [x + attention(norm(x)); x + feed-forward(norm(x))]   (feed-forward: Dense ff -> ReLU -> Dense dim)
+      -> average over real particles (empty slots skipped) [+ count] -> heads.
+    norm: 'none' (default; nothing to approximate on the chip), 'batch' (BatchNorm: after training a fixed multiply
+      + add per number, exact on the chip) or 'layer' (LayerNorm: standard, but needs 1/sqrt on the chip).
+    softmax: 'exact' or 'table' (the firmware's lookup-table softmax, see table_softmax).
+    Quantized models: 9-bit weights, 9-bit ReLU, and the running sum (residual stream) rounded to ap_fixed<16,6>."""
+    x = BatchNormalization(name='norm_input_tf' + suffix)(inputs)
+    x = L.dense(dim, 'tf_embed' + suffix, round_out=False)(x)   # rounded just below (running sum)
+    stream = lambda t, n: QActivation(activation='quantized_bits(16,6,alpha=1)', name=n)(t) if L.q else t
+    x = stream(x, 'tf_embed_q' + suffix)
+    if norm not in ("layer", "batch", "none"):
+        raise ValueError("--tf_norm must be layer, batch or none")
+    nrm = {"layer": lambda t, n: LayerNormalization(name=n)(t), "batch": lambda t, n: BatchNormalization(name=n)(t),
+           "none": lambda t, n: t}[norm]
+    for i in range(layers):
+        p = 'tf%i_' % (i + 1)
+        a = QSelfAttention(dim, heads, quantize=L.q, reg=L.reg, softmax=softmax, exp_table=exp_table, inv_table=inv_table,
+                           dense_out=L.dense_out, name=p + 'attn' + suffix)([nrm(x, p + 'norm1' + suffix), inputs])
+        x = stream(Add(name=p + 'add1' + suffix)([x, L.drop(a)]), p + 'add1_q' + suffix)
+        h = L.relu(p + 'ff_relu' + suffix)(L.dense(ff, p + 'ff1' + suffix)(nrm(x, p + 'norm2' + suffix)))
+        h = L.dense(dim, p + 'ff2' + suffix)(h)
+        x = stream(Add(name=p + 'add2' + suffix)([x, L.drop(h)]), p + 'add2_q' + suffix)
+    x = nrm(x, 'tf_norm_out' + suffix)
+    return MaskedAverage(add_count=add_count, name='avgpool_tf' + suffix)([x, inputs])
 
 
 def _cnn_branch(L, inputs, suffix=""):
@@ -652,7 +943,7 @@ def plain_dense_network(input_shape=None, pt_regress=False, quantize=True, reg=N
         x = L.relu('relu_%i' % (i + 1))(L.dense(u, 'Dense%i' % (i + 1))(x))
         if i < 3:
             x = L.drop(x)
-    jet_id = Activation('sigmoid', name='jetID_output')(L.dense(1, 'Dense_jetID')(x))
+    jet_id = L.sigmoid('jetID_output')(L.dense(1, 'Dense_jetID', round_out=False)(x))
     if not pt_regress:
         return Model(inputs=inputs, outputs=jet_id)
     pt = L.dense(1, 'pT_output', wide=True)(x)
@@ -668,6 +959,9 @@ def plain_dense_network_firmware(input_size = 80, pt_regress = True, input_norm 
     bits = 9
     bits_int = 2
     alpha_val = 1
+    # --quantize_dense_out: hidden Dense outputs rounded to the firmware's layerN_t = ap_fixed<16,6>
+    dense_out = (lambda t, n: QActivation(activation='quantized_bits(16,6,alpha=1)', name=n + '_out')(t)) \
+        if FW_EMULATION["quantize_dense_out"] else (lambda t, n: t)
 
     inputs = tf.keras.layers.Input(shape=(input_size,), name='model_input')
 
@@ -681,6 +975,7 @@ def plain_dense_network_firmware(input_size = 80, pt_regress = True, input_norm 
             kernel_quantizer=quantized_bits(bits, bits_int, alpha=alpha_val),
             bias_quantizer=quantized_bits(bits, bits_int, alpha=alpha_val),
             kernel_initializer='lecun_uniform', kernel_regularizer=reg)(x)
+    main_branch = dense_out(main_branch, 'Dense_1')
     main_branch = QActivation(activation=quantized_relu(bits), name='relu_1')(main_branch)
     if dropout > 0:
         main_branch = Dropout(dropout)(main_branch)
@@ -688,6 +983,7 @@ def plain_dense_network_firmware(input_size = 80, pt_regress = True, input_norm 
             kernel_quantizer=quantized_bits(bits, bits_int, alpha=alpha_val),
             bias_quantizer=quantized_bits(bits, bits_int, alpha=alpha_val),
             kernel_initializer='lecun_uniform', kernel_regularizer=reg)(main_branch)
+    main_branch = dense_out(main_branch, 'Dense_2')
     main_branch = QActivation(activation=quantized_relu(bits), name='relu_2')(main_branch)
     if dropout > 0:
         main_branch = Dropout(dropout)(main_branch)
@@ -695,6 +991,7 @@ def plain_dense_network_firmware(input_size = 80, pt_regress = True, input_norm 
             kernel_quantizer=quantized_bits(bits, bits_int, alpha=alpha_val),
             bias_quantizer=quantized_bits(bits, bits_int, alpha=alpha_val),
             kernel_initializer='lecun_uniform', kernel_regularizer=reg)(main_branch)
+    main_branch = dense_out(main_branch, 'Dense_3')
     main_branch = QActivation(activation=quantized_relu(bits), name='relu_3')(main_branch)
     if dropout > 0:
         main_branch = Dropout(dropout)(main_branch)
@@ -702,6 +999,7 @@ def plain_dense_network_firmware(input_size = 80, pt_regress = True, input_norm 
             kernel_quantizer=quantized_bits(bits, bits_int, alpha=alpha_val),
             bias_quantizer=quantized_bits(bits, bits_int, alpha=alpha_val),
             kernel_initializer='lecun_uniform', kernel_regularizer=reg)(main_branch)
+    main_branch = dense_out(main_branch, 'Dense_4')
     main_branch = QActivation(activation=quantized_relu(bits), name='relu_4')(main_branch)
     if dropout > 0:
         main_branch = Dropout(dropout)(main_branch)
@@ -709,6 +1007,7 @@ def plain_dense_network_firmware(input_size = 80, pt_regress = True, input_norm 
             kernel_quantizer=quantized_bits(bits, bits_int, alpha=alpha_val),
             bias_quantizer=quantized_bits(bits, bits_int, alpha=alpha_val),
             kernel_initializer='lecun_uniform', kernel_regularizer=reg)(main_branch)
+    main_branch = dense_out(main_branch, 'Dense_5')
     main_branch = QActivation(activation=quantized_relu(bits), name='relu_5')(main_branch)
     if dropout > 0:
         main_branch = Dropout(dropout)(main_branch)
@@ -716,7 +1015,8 @@ def plain_dense_network_firmware(input_size = 80, pt_regress = True, input_norm 
             kernel_quantizer=quantized_bits(16, 6, alpha=alpha_val),
             bias_quantizer=quantized_bits(16, 6, alpha=alpha_val),
             kernel_initializer='lecun_uniform', kernel_regularizer=reg)(main_branch)
-    jetID_branch = tf.keras.layers.Activation(activation='sigmoid', name='jetID_output')(jetID_branch)
+    jetID_branch = (TableSigmoid(name='jetID_output') if FW_EMULATION["sigmoid_table"]
+                    else tf.keras.layers.Activation(activation='sigmoid', name='jetID_output'))(jetID_branch)
 
     if not pt_regress:
         return tf.keras.Model(inputs = inputs, outputs = jetID_branch)
@@ -767,9 +1067,47 @@ def deepset_cnn_features(point_shape=None, cnn_shape=None, pt_regress=False, qua
     return deepset_cnn_jet(point_shape, cnn_shape, pt_regress, quantize, mask_empty, add_count, reg, dropout)
 
 
+# transformer: transformer encoder on the particles (see _transformer_branch), then the ID [+ pT] heads.
+#   Size: --tf_layers, --tf_dim, --tf_heads, --tf_ff; --tf_norm none | batch | layer; --tf_softmax exact | table.
+def transformer(input_shape=None, pt_regress=False, quantize=True, add_count=True, reg=None, dropout=0., tf_cfg=None):
+    L = Layers(quantize, reg=reg, dropout=dropout)
+    inputs = Input(shape=input_shape, name='model_input')
+    return Model(inputs=inputs, outputs=_heads(L, _transformer_branch(L, inputs, add_count=add_count, **tf_cfg), pt_regress))
+
+
+# transformer_cnn_features: deepset_cnn_features with the transformer in place of the deep set. Inputs: [particles, (1, P, F) image]
+def transformer_cnn_features(point_shape=None, cnn_shape=None, pt_regress=False, quantize=True, add_count=True, reg=None,
+                             dropout=0., tf_cfg=None):
+    L = Layers(quantize, reg=reg, dropout=dropout)
+    point_in = Input(shape=point_shape, name='point_input')
+    cnn_in = Input(shape=cnn_shape, name='cnn_input')
+    x = Concatenate(name='concat')([_cnn_branch(L, cnn_in), _transformer_branch(L, point_in, add_count=add_count, **tf_cfg)])
+    return Model(inputs=[point_in, cnn_in], outputs=_heads(L, x, pt_regress))
+
+
+def transformer_settings(cfg):
+    """Transformer size from the config (defaults for configs that don't have them)."""
+    # .get defaults = what configs from before these options were trained with (LayerNorm, exact softmax)
+    return dict(layers=int(cfg.get("tf_layers", 2)), dim=int(cfg.get("tf_dim", 32)), heads=int(cfg.get("tf_heads", 2)),
+                ff=int(cfg.get("tf_ff", 64)), norm=cfg.get("tf_norm", "layer"), softmax=cfg.get("tf_softmax", "exact"),
+                exp_table=parse_fixed(cfg.get("tf_softmax_exp_table", "18,5")),
+                inv_table=parse_fixed(cfg.get("tf_softmax_inv_table", "18,8")))
+
+
+def parse_fixed(text):
+    """'18,5' (or [18, 5]) -> (18, 5): an ap_fixed<width, integer> type."""
+    w, i = [int(v) for v in (text.split(",") if isinstance(text, str) else text)]
+    if not 0 < i < w:
+        raise ValueError("fixed-point type '%s': need width > integer bits > 0" % (text,))
+    return w, i
+
+
 def build_model(cfg, X):
     """Build the model named in cfg for inputs X."""
     m, pr, q = cfg["model_fn"], cfg["pt_regress"], cfg["quantize_w_act"]
+    FW_EMULATION.update(quantize_dense_out=bool(cfg.get("quantize_dense_out", False)),
+                        sigmoid_table=bool(cfg.get("sigmoid_table", False)))
+    MODEL_OPTIONS.update(charge_head=bool(cfg.get("charge_head", False)))
     rd = dict(reg=regularizer(cfg.get("l1_reg", 0.), cfg.get("l2_reg", 0.)),
               dropout=cfg.get("dropout", 0.2 if m == "plain_dense_network" else 0.))   # .get: configs from older code
     if m == FIRMWARE_MODEL:
@@ -780,6 +1118,12 @@ def build_model(cfg, X):
         return deepset(input_shape=X.shape[1:], pt_regress=pr, quantize=q, mask_empty=cfg["mask_empty"], add_count=cfg["add_count"], **rd)
     if m in ("cnn_jet", "cnn_features"):
         return globals()[m](input_shape=X.shape[1:], pt_regress=pr, quantize=q, **rd)
+    if m == "transformer":
+        return transformer(input_shape=X.shape[1:], pt_regress=pr, quantize=q, add_count=cfg["add_count"],
+                           tf_cfg=transformer_settings(cfg), **rd)
+    if m == "transformer_cnn_features":
+        return transformer_cnn_features(point_shape=X[0].shape[1:], cnn_shape=X[1].shape[1:], pt_regress=pr, quantize=q,
+                                        add_count=cfg["add_count"], tf_cfg=transformer_settings(cfg), **rd)
     return globals()[m](point_shape=X[0].shape[1:], cnn_shape=X[1].shape[1:], pt_regress=pr, quantize=q,
                         mask_empty=cfg["mask_empty"], add_count=cfg["add_count"], **rd)
 

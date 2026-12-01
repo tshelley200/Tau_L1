@@ -17,6 +17,8 @@ qcd_dir: /n/holystore01/LABS/iaifi_lab/Users/tshelley2002/L1NNTau/QCD_Pt15To3000
 n_sig_events: all            # events to use: all or a number. Events are shuffled (data seed), the first N kept,
 n_bkg_events: all            #   then split into train / val / test. Signal = all signal folders together
 n_qcd_events: all
+qcd_in_val: false            # QCD also in validation: QCD split train / val (no test). Default: all QCD in training
+qcd_val_frac: 0.2            # share of QCD events used for validation when qcd_in_val is on
 model_out: /n/holystore01/LABS/iaifi_lab/Lab/phlab-l1nntau/models/test/deepset.h5   # (set automatically by jobs/)
 seed: 1111                   # training seed; also the data seed unless data_seed is set
 data_seed: null              # seed for the event shuffle and the train/val/test split. null: seed
@@ -28,7 +30,9 @@ mlflow_experiment: null      # null: the model folder name (e.g. study1)
 
 # ---------------- model and inputs ----------------
 model_fn: deepset            # plain_dense_network | plain_dense_network_firmware | deepset |
-                             # cnn_jet | cnn_features | deepset_cnn_jet | deepset_cnn_features
+                             # cnn_jet | cnn_features | deepset_cnn_jet | deepset_cnn_features |
+                             # transformer | transformer_cnn_features
+n_particles: 10              # particles per candidate (highest pT first); at most what the ntuples store. Firmware: 10
 extra_inputs: none           # Layer-2 fields by index, e.g. "[0-5]" or [0, 1, 5]:
                              #   0 z0, 1 dxy, 2 track quality, 3 PUPPI weight, 4 e/gamma ID, 5 charge
 unassigned_inputs: none      # Layer-1-only fields by index:
@@ -38,13 +42,25 @@ quantize_w_act: true         # 9-bit weights and activations (always on for the 
 firmware_io_precision: false # inputs / outputs in the firmware's number formats (always on for the firmware baseline)
 jet_grid: 8                  # cnn_jet / deepset_cnn_jet: cells per side of the eta-phi image
 mask_empty: true             # deep sets: skip empty particle slots in the average
-add_count: true              # deep sets: add the number of real particles
+add_count: true              # deep sets / transformers: add the number of real particles
+tf_layers: 2                 # transformers: encoder blocks
+tf_dim: 32                   # transformers: vector size per particle (multiple of tf_heads)
+tf_heads: 2                  # transformers: attention heads
+tf_ff: 64                    # transformers: feed-forward size (usually 2-4 x tf_dim)
+tf_norm: none                # transformers: none | batch (BatchNorm, exact on chip) | layer (LayerNorm)
+tf_softmax: exact            # transformers: exact | table (the firmware's lookup-table softmax)
+tf_softmax_exp_table: "18,5" # table types ap_fixed<width,integer> for tf_softmax: table (18,6 for n_particles 16)
+tf_softmax_inv_table: "18,8"
+quantize_dense_out: false    # hidden Dense / Conv outputs rounded to the firmware's ap_fixed<16,6> (quantized models)
+sigmoid_table: false         # ID score through the firmware's 1024-entry sigmoid table
 input_norm: false            # firmware baseline only: normalization layer on the raw inputs (no longer the deployed network).
                              #   The other models always normalize (plain_dense_network: StandardScaler; deep sets / CNNs: layer)
 
 # ---------------- pT regression and pruning ----------------
 pt_regress: null             # pT-correction output. null: on for the firmware baseline, off otherwise
 gamma: null                  # ID-loss weight (pT loss gets 1 - gamma). null: 0.3 firmware baseline, 0.7 otherwise
+charge_head: false           # third head: tau charge (needs the genpdgid1 branch)
+charge_lambda: 0.0           # charge-loss weight: gamma*ID + lambda*charge + (1-gamma-lambda)*pT
 prune_sparsity: null         # fraction of weights set to zero. null: 0.6 firmware baseline, 0 otherwise
 pt_train_fakes: false        # also train the pT head on MinBias + QCD with target ratio 1 (slide 7 fix)
 
@@ -58,11 +74,12 @@ eta_min: 0.0                 # |eta| >= eta_min
 eta_max: 3.0                 # |eta| <  eta_max
 pt_norm: false               # divide particle pT and cluster pT by the tau's L1 pT
 pt_weighting: none           # none (all weights 1) | class (sig/bkg balance only) | balance (sig = bkg per pT bin) | flat (+ all pT bins equal)
+endcap_boost: 1.0            # training weight x this for |eta| >= 1.5 (sig and bkg); 1 = off
 
 # ---------------- training ----------------
 load: false                  # continue training model_out; saved as <name>_cont.h5
 batch_size: null             # null: 256 firmware baseline, 100 otherwise
-epochs: null                 # null: 20 firmware baseline, 45 otherwise
+epochs: null                 # null: 20 firmware baseline, 55 otherwise
 learning_rate: 0.0009        # starting learning rate; x lr_factor after 5 epochs without improvement, down to min_lr
 min_lr: 5.0e-07              # lowest learning rate the scheduler can reach
 lr_factor: 0.7               # each reduction: new learning rate = lr_factor x old one

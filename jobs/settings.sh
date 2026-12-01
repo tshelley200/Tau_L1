@@ -18,6 +18,9 @@ export MLFLOW_TRACKING_URI=${MLFLOW_TRACKING_URI:-file:/n/holystore01/LABS/iaifi
 
 # --- software ---
 ENV_NAME=${ENV_NAME:-tau_nn}    # conda/mamba environment (see README "Installation")
+# the environment's python, called by its full path (no "activate" needed, which can fail inside jobs).
+# Default: ~/.conda/envs/$ENV_NAME/bin/python if it exists; empty -> "module load python" + "source activate $ENV_NAME"
+if [ -z "$PYTHON_BIN" ] && [ -x "$HOME/.conda/envs/$ENV_NAME/bin/python" ]; then PYTHON_BIN=$HOME/.conda/envs/$ENV_NAME/bin/python; fi
 
 # --- SLURM resources for each training job ---
 #   use                                   PARTITION  GPUS  CPUS  MEM   TIME

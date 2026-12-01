@@ -18,15 +18,24 @@ for s in bkg qcd; do
     VAR=${s^^}_DIR
     if [ -z "$CONFIG" ] || ! grep -qE "^${s}_dir:" "$CONFIG"; then DIRS="$DIRS --${s}_dir ${!VAR}"; fi
 done
-CMD="python -u training.py$DIRS --model_out $MODEL_DIR/$NAME.h5 $ARGS"
+PY=${PYTHON_BIN:-python}
+CMD="$PY -u training.py$DIRS --model_out $MODEL_DIR/$NAME.h5 $ARGS"
 echo "[$(date)] job $SLURM_ARRAY_TASK_ID: $NAME"
 echo "$CMD"
 if [ "${DRY_RUN:-0}" = "1" ]; then exit 0; fi   # DRY_RUN=1: only print the command
 
-# --- software environment ---
-module load python
-source activate "$ENV_NAME"
+# --- software environment: the env's python by full path (PYTHON_BIN), else module + activate ---
+if [ -z "$PYTHON_BIN" ]; then
+    module load python
+    source activate "$ENV_NAME"
+fi
 export TF_CPP_MIN_LOG_LEVEL=2   # hide TensorFlow's harmless info messages
+# stop early, with a clear message, if this python is not the training environment
+if ! "$PY" -c "import uproot, tensorflow, qkeras" >/dev/null 2>&1; then
+    echo "ERROR: $(command -v "$PY" || echo "$PY") is not the '$ENV_NAME' environment (cannot import uproot / tensorflow / qkeras)."
+    echo "       Set PYTHON_BIN in jobs/settings.sh to that environment's python, e.g. ~/.conda/envs/$ENV_NAME/bin/python"
+    exit 1
+fi
 
 cd "$REPO_DIR/merged_training"
 eval "$CMD"   # eval: so quoted lists like --extra_inputs "[0-5]" arrive as one argument

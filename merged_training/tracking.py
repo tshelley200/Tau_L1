@@ -5,14 +5,29 @@
   - the model file and its _config.json (artifacts).
 If mlflow is missing or the tracking store can't be reached, training still runs (with a warning)."""
 import os
+import sys
 import time
+import random
 import socket
 import getpass
 
-import tensorflow as tf
-
 # shared store for the lab (a folder; MLflow writes one sub-folder per experiment / run)
 DEFAULT_URI = "file:/n/holystore01/LABS/iaifi_lab/Lab/phlab-l1nntau/mlruns"
+
+
+def get_or_create_experiment(mlflow, name, attempts=8):
+    """Experiment id for this name, creating it if needed. Safe when several jobs start at once: on a clash it waits
+    a random moment and looks again (MLflow's file store can't create one experiment from many processes at once)."""
+    for attempt in range(attempts):
+        try:
+            exp = mlflow.get_experiment_by_name(name)
+            if exp is not None:
+                return exp.experiment_id
+            return mlflow.create_experiment(name)
+        except Exception:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(1 + attempt + random.random() * 2)
 
 
 def metric_name(key):
@@ -24,6 +39,10 @@ def metric_name(key):
         name = "lr"
     elif k == "loss":
         name = "loss"
+    elif "charge_output" in k:
+        name = "charge_loss" if k.endswith("_loss") else "charge_acc_weighted" if k.endswith("accuracy") else None
+        if name is None:
+            return None
     elif k.endswith("pt_output_loss"):
         name = "pt_loss"
     elif k.endswith("_loss"):
@@ -58,15 +77,11 @@ class Tracker:
         self.run_name = os.path.splitext(os.path.basename(args.model_out))[0]
         try:
             mlflow.set_tracking_uri(uri)
-            for attempt in range(6):   # several SLURM jobs may create the same experiment at the same moment
-                try:
-                    mlflow.set_experiment(experiment)
-                    break
-                except Exception:
-                    if attempt == 5:
-                        raise
-                    time.sleep(1 + attempt)
-            mlflow.start_run(run_name=self.run_name)
+            exp_id = get_or_create_experiment(mlflow, experiment)
+            run = mlflow.start_run(run_name=self.run_name, experiment_id=exp_id)   # explicit id: never lands in Default
+            if run.info.experiment_id != exp_id:
+                raise RuntimeError("run started in experiment %s instead of %s" % (run.info.experiment_id, exp_id))
+            mlflow.set_tag("experiment_name", experiment)   # the intended experiment, in case runs ever need moving
             self.on = True
             print("MLflow: experiment '%s', run '%s' (store: %s)" % (experiment, self.run_name, uri))
         except Exception as e:
@@ -102,6 +117,7 @@ class Tracker:
 
     def callback(self):
         """Keras callback: log the epoch's metrics (and the learning rate) at the end of every epoch."""
+        import tensorflow as tf
         tracker = self
 
         class _EpochLogger(tf.keras.callbacks.Callback):
@@ -118,3 +134,12 @@ class Tracker:
         if self.on:
             self._safe(lambda: self.mlflow.end_run(status=status))
             self.on = False
+
+
+if __name__ == "__main__":
+    # create MLflow experiments up front (used before submitting many jobs, so they don't race to create them):
+    #   python tracking.py <store uri> <experiment> [<experiment> ...]
+    import mlflow
+    mlflow.set_tracking_uri(sys.argv[1])
+    for name in sys.argv[2:]:
+        print("MLflow experiment ready: %s (id %s)" % (name, get_or_create_experiment(mlflow, name)))

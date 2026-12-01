@@ -220,6 +220,8 @@ Choose one with `--model_fn`. Each model takes the (up to) 10 particles of a tau
 | `cnn_features` | CNN on the **particles × features table** as a picture | (1, 10, F) | No |
 | `deepset_cnn_jet` | Deep set on the particles **+** CNN on the η–φ image, combined | [(10, F), (C, grid, grid)] | No |
 | `deepset_cnn_features` | Deep set on the particles **+** CNN on the features table, combined | [(10, F), (1, 10, F)] | No |
+| `transformer` | Transformer encoder: particles look at each other (self-attention), then averaged | (10, F) | No |
+| `transformer_cnn_features` | `deepset_cnn_features` with the transformer in place of the deep set | [(10, F), (1, 10, F)] | No |
 
 F = inputs per particle, C = image channels (section 6).
 
@@ -231,6 +233,15 @@ F = inputs per particle, C = image channels (section 6).
   (slot 1 = hardest particle) and which slots are empty.
 * **Deep set.** A tau candidate is a *set* of particles; their order shouldn't matter. One small network runs on each particle (shared weights), the
   results are averaged over the real particles (empty slots skipped, `--mask_empty`) and the number of particles is added (`--add_count`).
+* **Transformer (`transformer`, `transformer_cnn_features`).** Like a deep set, but before averaging, every particle looks at every other
+  particle (self-attention) and updates its vector with what it sees. Per block: attention, then a small feed-forward net (Dense `tf_ff` → ReLU → Dense `tf_dim`),
+  each added back (element by element) to the particle's vector. Size: `--tf_layers` blocks, `--tf_dim` numbers per particle,
+  `--tf_heads` attention heads, `--tf_ff`. Normalization before attention / feed-forward (`--tf_norm`): `none` (default),
+  `batch` (BatchNorm: after training a fixed multiply + add, exact on the chip) or `layer` (LayerNorm: standard, but the chip needs 1/√x).
+  **Quantized** (default): all Dense layers have 9-bit weights and ReLUs are 9-bit, as in the firmware; the attention products (Q·Kᵀ, scores·V) and the
+  running sum are rounded to `ap_fixed<16,6>`, and the attention weights to 16 bits in [0, 1). The softmax is exact, or the firmware's
+  lookup-table version with `--tf_softmax table` (section 6, "Firmware emulation"). Empty particle slots get no attention.
+  hls4ml can't convert the attention layer (hls4ml 1.1 has no attention layer for Vivado): it needs custom HLS.
 * **CNN on the jet image (`cnn_jet`).** The particles are drawn onto an η–φ grid around the seed (`--jet_grid`, default 8×8 cells of 0.1).
   The image has one **channel** per feature: e.g. one grid shows where the pT is, one where the photons are, one the z0 of the charged particles.
   3×3 filters slide over the grid and learn patterns such as "a hard charged particle with photons next to it" (τ → π± π⁰).
@@ -267,6 +278,7 @@ Run `python training.py -h` for the full list.
 | `--bkg_dir`, `--qcd_dir` | the lab folders (section 3) | MinBias and QCD folders |
 | `--n_sig_events`, `--n_bkg_events`, `--n_qcd_events` | `all` | How many events per sample (shuffled with the data seed, first N kept) |
 | `--data_seed` | = `--seed` | Seed for the event shuffle and the train/val/test split |
+| `--qcd_in_val`, `--qcd_val_frac` | off, 0.2 | Also put QCD in validation: QCD events are split train / val (20% val), never test. Off = all QCD in training |
 | `--list_files` | off | Only print which files are read, then stop |
 | `--model_out` | a test path | Where to save the trained model (`.h5`); the folder is created if needed |
 | `--seed` | 1111 | Random seed for training (and the data, unless `--data_seed` is set). Change it to check how stable a result is |
@@ -285,7 +297,14 @@ Run `python training.py -h` for the full list.
 | `--quantize_w_act` / `--no-quantize_w_act` | on | 9-bit weights and activations |
 | `--firmware_io_precision` | off | Inputs and outputs in the firmware's number formats (below) |
 | `--jet_grid` | 8 | Cells per side of the η–φ image (`cnn_jet`, `deepset_cnn_jet`) |
-| `--mask_empty`, `--add_count` | on | Deep sets: skip empty particle slots in the average; add the particle count |
+| `--mask_empty`, `--add_count` | on | Deep sets: skip empty particle slots in the average; add the particle count (`--add_count` also for transformers) |
+| `--n_particles` | 10 | Particles per candidate (highest pT first). Up to 10: the NN input `m_inputs` (quantized, bit-exact). More than 10 (e.g. 16): needs the `part_inputs[16][8]` branch (floats). Every slot is quantized with the firmware formulas (pT in 0.25 GeV steps, wrapping above 512 GeV like `input_t`; dEta / dPhi in 1/64 steps from π/720 units), then slots 0–9 are replaced by `m_inputs` itself, and the agreement of the two is printed per file. `extra_inputs` / `unassigned_inputs` use the same slots. The firmware network takes 10 |
+| `--tf_layers`, `--tf_dim`, `--tf_heads`, `--tf_ff` | 2, 32, 2, 64 | Transformers: encoder blocks, numbers per particle, attention heads (must divide `tf_dim`), feed-forward size |
+| `--tf_norm` | `none` | Transformers: normalization before attention / feed-forward: `none`, `batch` (BatchNorm, exact on the chip) or `layer` (LayerNorm). Models trained before this option used `layer` |
+| `--tf_softmax` | `exact` | Transformers: `table` = the firmware's lookup-table softmax (below) |
+| `--tf_softmax_exp_table`, `--tf_softmax_inv_table` | `18,5`, `18,8` | Table types `ap_fixed<width,integer>` for `--tf_softmax table`. Set the same types in the firmware |
+| `--quantize_dense_out` | off | Every hidden Dense / Conv output rounded to the firmware's `ap_fixed<16,6>` before its ReLU (needs `--quantize_w_act`) |
+| `--sigmoid_table` | off | ID score through the firmware's 1024-entry sigmoid table, so training scores equal the CMSSW / firmware ones |
 | `--input_norm` | off | Firmware baseline only: add a normalization layer on the raw inputs (**no longer the deployed network**). The other models always normalize: `plain_dense_network` with a StandardScaler (saved as `<name>_scaler.pkl`), deep sets and CNNs with a normalization layer |
 
 **Inputs per particle (F)**
@@ -311,12 +330,37 @@ the same cell, pT and the type flags are added; the other channels take the valu
 
 Inputs are rounded during training; outputs are rounded when the model is evaluated (`plot.py`, `predict.py`). The firmware baseline always uses firmware precision.
 
+**Firmware emulation inside the network** (optional; for a model meant to match the chip bit-for-bit). The chip computes every step in
+fixed point. What training does for each step:
+
+| Step | On the chip | In training |
+|---|---|---|
+| Sums inside Dense / Conv layers, residual adds | Exact (fixed-point adds don't round, as long as the sum fits); rounded once to the layer type | Exact; the layer output is rounded (`--quantize_dense_out` for hidden layers; the transformer's running sum always, when quantized) |
+| ReLU | `ap_ufixed<9,0>` (rounded, saturated at 1) | `quantized_relu(9)`: the same |
+| Output sigmoid | 1024-entry lookup table over [−8, 8) | Exact, or the same table with `--sigmoid_table` |
+| Attention softmax | Lookup tables for eˣ and 1/x (hls4ml "stable" softmax) | Exact, or the same tables with `--tf_softmax table` |
+| LayerNorm | Needs 1/√x: no hls4ml version exists | Use `--tf_norm none` or `batch` for chip-exact models |
+
+The table options keep the gradients of the exact functions (straight-through), so training works as usual.
+
+*Softmax table types.* `--tf_softmax_exp_table` holds e^(score − max score), which is between 0 and 1, and their sum, which is at most
+the number of particles. The integer bits include the sign, so `18,5` holds up to 16 (`18,6` up to 32, for `--n_particles 16`).
+It also sets how finely the sum is looked up in the 1/x table: hls4ml's default `18,8` gives 0.25 steps (attention weights can sum to
+1.25), while `18,5` gives 1/32 steps (about 0.02).
+
+*Sigmoid table.* `--sigmoid_table` follows official hls4ml: ID logits below −8 give a score of about 0. The copy of `nnet_activation.h` in
+the tau firmware (`taus/nn/nnhdrs/.../nnet_utils`) has an `unsigned` table index without the `< 0` check, so there logits below −8 give a
+score of about **1**. `training.py` warns when a model produces such logits. Fix before deploying such a model: `int index;` and
+`if (index < 0) index = 0;`. The current deployed network never goes below about −3.5, so it isn't affected.
+
 ### pT regression and pruning
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--pt_regress` / `--no-pt_regress` | on for the firmware baseline, off otherwise | Add the pT-correction output |
-| `--gamma` | 0.3 firmware baseline, 0.7 otherwise | Weight of the ID loss; the pT loss gets 1 − gamma |
+| `--gamma` | 0.3 firmware baseline, 0.7 otherwise | Weight of the ID loss; the pT loss gets 1 − gamma (− charge_lambda) |
+| `--charge_head` | off | Third output: the probability that the tau is positive. Trained on real taus with the true charge −sign(`genpdgid1`) (τ⁻ has pdgId +15); fakes and taus without a known charge get weight 0. Needs the `genpdgid1` branch. Deep sets, CNNs and transformers only |
+| `--charge_lambda` | 0 | Weight of the charge loss: total = gamma·ID + lambda·charge + (1 − gamma − lambda)·pT; without `--pt_regress`: (1 − lambda)·ID + lambda·charge |
 | `--prune_sparsity` | 0.6 firmware baseline, 0 otherwise | Gradually set this fraction of weights to zero during training (early stopping is off while pruning) |
 | `--pt_train_fakes` | off | Also train the pT head on fakes (MinBias + QCD) with target ratio 1, i.e. "no correction". Without it, the pT loss uses real taus only |
 
@@ -334,7 +378,7 @@ Inputs are rounded during training; outputs are rounded when the model is evalua
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--epochs` | 20 firmware baseline, 45 otherwise | Maximum passes over the data (stops early if validation stops improving for 10 epochs, unless pruning) |
+| `--epochs` | 20 firmware baseline, 55 otherwise | Maximum passes over the data (stops early if validation stops improving for 10 epochs, unless pruning) |
 | `--learning_rate` | 9e-4 | Starting learning rate. After 5 epochs without validation improvement it is multiplied by `--lr_factor`, down to `--min_lr` |
 | `--min_lr` | 5e-7 | Lowest learning rate the scheduler can reach |
 | `--lr_factor` | 0.7 | Each reduction: new learning rate = 0.7 × old one |
@@ -453,13 +497,21 @@ python plot.py --plot_dir ../plots/ --models model_a.h5 model_b.h5 --labels "Mod
 | `--plot_dir` | `../plots/` | Output folder |
 | `--cmssw_baseline` / `--no-cmssw_baseline` | on | Add the deployed CMSSW NN |
 | `--sig_dirs`, `--bkg_dir`, `--n_sig_events`, `--n_bkg_events` | from the first model | Test data (the test split of those events). Using part of MinBias scales the rate correctly |
-| `--pt_cut`, `--pt_max`, `--eta_min`, `--eta_max` | from the first model | Cuts for the test set |
+| `--charge_cone` | 0.1 | ΔR of the cone whose summed charge gives the tau charge in `efficiency_ditau_cone.png` |
+| `--turnon_region` | 20 60 | True-pT range (GeV) of the "highest turn-on efficiency" working point; also shown in the legends |
+| `--two_region_P` | 30 40 50 60 | pT-dependent score cut: switch points P (L1 pT, GeV) to scan |
+| `--two_region_metric` | `overall` | What the pT-dependent cut maximizes: `overall` (single-τ efficiency, all taus), `plateau` (efficiency for true pT > `--plateau_gen_pt`), `turnon` (lowest turn-on) |
+| `--two_region_score_step` | 0.05 | Score-cut steps of that scan (s_high ≤ s_low). The single-cut working points are also tried, so it's never worse than them |
+| `--pt_cut`, `--pt_max`, `--eta_min`, `--eta_max` | from the first model; \|η\| at most **2.1** | Cuts for the test set. **All models are evaluated with these cuts**, and the rates count only candidates inside them. `eta_max` defaults to the first model's value but at most 2.1 (endcap = 1.5–2.1 in every region plot); pass `--eta_max 3.0` for the old range. A warning is printed when a model was trained on a smaller range (e.g. barrel-only), and the cuts are printed at the start |
 | `--train_frac`, `--val_frac`, `--test_frac`, `--seed`, `--data_seed` | from the first model | Must match training, otherwise test events may have been used in training (a warning is printed) |
 | `--n_minbias_events` | counted from the files | Total number of MinBias events, if the files have no `ntuple/tree` |
 | `--linewidth` | 2.5 | Thickness of all curves |
 | `--rate_pt_cuts` | 35 75 | Extra rows of `rate_vs_eff.png` (cuts on the corrected pT, GeV); the training pT cut is always the first row |
 | `--ditau_rate` | 28 | Di-τ rate (kHz) of the stars on the rate maps and of every model's working points |
-| `--turnon_frac`, `--plateau_gen_pt` | 0.95, 80 | Turn-on working point: the gen pT where efficiency reaches 95% of the plateau (efficiency for gen pT > 80 GeV) |
+| `--turnon_frac`, `--plateau_gen_pt` | 0.80, 80 | Turn-on: the gen pT where efficiency reaches 80% of the plateau |
+| `--turnon_method` | `fit` | `fit`: fit efficiency vs gen pT with an error function, plateau × ½[1 + erf((pT − μ)/(√2σ))], and take the 80% point from the fit (smooth, no bin-to-bin jumps). `crossing`: the first 2-GeV bin reaching 80% of the efficiency above `--plateau_gen_pt` (used as fallback when the fit fails) |
+| `--linear_max_pt`, `--linear_metric` | 20, `overall` | Linear ID cut: score > a − b·L1 pT and L1 pT > x. a and b are scanned; x is set by the 28 kHz rate and may be at most `linear_max_pt`. Best by `overall` / `plateau` / `turnon` |
+| `--linear_a_step`, `--linear_b_step`, `--linear_max_slope` | 0.05, 0.0025, 0.04 | Scan of a (0–2) and b (0 to the max slope, per GeV) |
 | `--eff_gen_pt` | 60 | Efficiency vs η uses true taus with gen pT above this (GeV) |
 | `--map_pt_max` | 100 | Top of the rate maps' pT axis (GeV) |
 
@@ -475,9 +527,21 @@ legend), and the deployed NN uses its own corrected pT (`ptcorr`).
 | `pt_response.png` | pT / true pT for taus: raw L1, the deployed CMSSW correction, and each model with a pT head. Peak at 1 and narrow = good |
 | `pt_distribution.png` | True (gen) pT, filled grey, and each NN's corrected pT. Closer to the grey = better |
 | `rate_maps.png` | Di-τ rate (MinBias events with ≥ 2 candidates passing) vs min NN score and min pT, one map per model. Stars: the pT cut giving 28 kHz at each score cut; ○ / □: the model's two working points |
+| `rate_map_stars_gen.png` | The same 28 kHz lines with the **equivalent gen-pT threshold** on the y axis (gen pT where each cut pair's efficiency reaches 80% of plateau, from the error-function fit). Same truth for every model, so pT calibration can't move a line. Lower = better |
+| `rate_line_vs_cmssw.csv` | Each model's 28 kHz line minus the deployed NN's at the same score cuts, in corrected pT and in gen pT (negative = below). Also printed |
 | `rate_map_stars.png` | The 28 kHz stars of all models together. Lower stars = lower pT thresholds at the same rate (compare pT heights; score values aren't comparable between models) |
 | `efficiency_max_eff.png` | Efficiency vs true pT (turn-on) and vs true η (true pT > 60 GeV), each model at **its own** 28 kHz working point with the most taus passing. Same rate for every model, so the comparison is fair. Denominator = every true tau, also those without an L1 candidate; 68% Clopper-Pearson error bars |
-| `efficiency_turnon.png` | The same, each model at its 28 kHz working point whose turn-on reaches 95% of its plateau at the lowest true pT |
+| `efficiency_turnon.png` | The same, each model at its 28 kHz working point whose turn-on reaches 80% of its plateau at the lowest true pT |
+| `ditau_map_sum_reco.png`, `ditau_map_sum_gen.png` | 28 kHz di-τ lines for a cut on the **sum** of the two candidates' NN scores (x) and both L1 pT > y. `reco`: y = the lower corrected L1 pT; `gen`: y = the subleading gen pT where the **di-τ** efficiency reaches 80% of its plateau. Square = each model's lowest di-τ turn-on |
+| `ditau_map_min_reco.png`, `ditau_map_min_gen.png` | The same for a cut on the **min** of the two scores (both > x; the reco version equals `rate_map_stars.png`) |
+| `efficiency_regions.png` | Single-τ efficiency vs gen pT, barrel (\|η\| < 1.5) and endcap (1.5–2.1) separately, at the highest-efficiency and lowest-turn-on working points |
+| `efficiency_regions_ditau.png` | Di-τ efficiency (both pass, lowest-turn-on point) vs subleading gen pT, barrel / endcap: rows = both taus in the region, or the subleading tau in the region |
+| `efficiency_ditau_linear.png` | Di-τ efficiency (3 charge rows) with each model at its best **linear ID cut** (also a row of `efficiency_working_points.png`) |
+| `efficiency_ditau.png` | **Di-τ** efficiency: both true taus of an event pass the same cuts (each model at its lowest-turn-on 28 kHz point). Left: vs the **subleading** tau's true pT (the softer tau is the one that fails). Right: vs true η with both taus above 60 GeV, η of **both** taus filled (2 entries per event). Rows: no charge requirement; **opposite charges**; **same charges**, all with the same cuts (legend: di-τ rate without and with each charge requirement). A tau with charge 0 (no charged particle in its cone) counts in neither charge row. Tau charge = charge of the highest-pT charged particle in the cone (= the seed's charge when the seed is charged; the firmware takes the tau charge from the seed). Denominator = signal events with 2 true taus in the η range |
+| `efficiency_working_points.png` | **Single-τ** efficiency (vs true pT, and vs η for true pT > 60 GeV), one row per way of choosing each model's cuts, all at the 28 kHz di-τ rate: **highest efficiency** (all taus); **lowest turn-on**; **highest plateau** (most taus with true pT > 80 GeV); **highest turn-on efficiency** (most taus with true pT in `--turnon_region`, default 20–60 GeV); **pT-dependent score cut** (score > s_low below L1 pT P, > s_high above it, plus one L1 pT cut x that sets the rate; scanned together, best by `--two_region_metric`). Every panel has the No NN curve |
+| `efficiency_ditau_cone.png` | Same as `efficiency_ditau.png`, but tau charge = sign of the summed charge of the charged particles within ΔR < `--charge_cone` (0.1) of the seed |
+| **vs reco pT** (all single-τ and di-τ efficiency plots) | An extra column: efficiency vs the **corrected L1 pT** (the regression output the trigger cuts on), for taus with an L1 candidate (di-τ: the lower of the two). The pT cut is a sharp step there, so any loss above it comes from the score cut. The No NN curve is 1 there by construction |
+| `efficiency_no_nn.png` | Efficiency with **no NN** (the tau has an L1 candidate in the training pT / η selection; no score or pT cut), single τ and di-τ. The same "No NN" curve is in every efficiency plot: the most any NN can reach |
 | `<label>_test.npz` | Each model's test-set outputs, for your own plots: `id_score`, `corrected_pt`, `reco_pt`, `ptcorr_cmssw`, `gen_pt`, `gen_eta`, `eta`, `label`, `event_id` |
 
 Load the `.npz` in Python with `z = np.load("Model_A_test.npz"); z["id_score"]`.
@@ -499,6 +563,7 @@ It has exactly the same layout as the firmware and CMSSW network: 80 inputs, ID 
 | `plain_dense_network` (quantized) | Yes | No: different layout and inputs |
 | `deepset`, `deepset_cnn_*` | Only with `--no-mask_empty` (the masked average is a custom layer) | No: new firmware block |
 | `cnn_*` | Yes | No: new firmware block |
+| `transformer`, `transformer_cnn_features` | No (custom quantized attention layer) | No: new firmware block |
 | Anything using `extra_inputs` / `unassigned_inputs` | Yes | No: the tau board would also need those inputs (Layer-1-only fields don't reach it at all) |
 
 **Export**
@@ -579,6 +644,10 @@ Every training (notebook, terminal or SLURM) is logged automatically as one **ML
   `models/<user>/study1` is the experiment `study1`, and notebook runs are `notebook`. Set `--mlflow_experiment` to choose.
 * **Crashes:** a run that crashes is marked `FAILED`; one that is still training shows `RUNNING`.
 * **Install (once):** `pip install "mlflow>=2.17,<3"` in the `tau_nn` environment. Without it, training still works and prints a warning.
+
+**Rank by trigger performance:** `score_runs("<experiment>")` in the notebook (or `python score_runs.py --experiment <name>`)
+scores every finished run on the **test** split once and stores `test_roc_auc`, `test_id_loss`, `eff_28kHz`, `turnon80_28kHz` (80% of plateau, error-function fit; was `turnon95_28kHz` before, rescore older runs),
+`pt_median`, `pt_resolution` in MLflow; then `runs_table("<experiment>", sort_by="eff_28kHz")`. Runs already scored are skipped.
 
 **Look at the runs**
 * **Table in the notebook** (section 6): `runs_table()` shows one row per run, best first, with only the options that differ between runs.

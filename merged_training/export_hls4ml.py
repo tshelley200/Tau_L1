@@ -37,6 +37,8 @@ def main(args):
               "no normalization). The export works, but the firmware input/packing code would need changes.")
     if not cfg["quantize_w_act"]:
         print("WARNING: model trained with --no-quantize_w_act (float weights); hls4ml will pick its own precision")
+    if cfg["model_fn"] in TRANSFORMER_MODELS:
+        raise ValueError("Transformer models use a custom quantized attention layer, which hls4ml can't convert yet.")
     if cfg["model_fn"] in DEEPSET_MODELS and cfg["mask_empty"]:
         raise ValueError("This deep set uses the custom MaskedAverage layer, which hls4ml can't convert. "
                          "Retrain with --no-mask_empty to export it.")
@@ -44,6 +46,12 @@ def main(args):
         print("NOTE: model has no pT head; the firmware/CMSSW network expects 2 outputs (ID + pT correction)")
 
     model = load_qmodel(args.model, compile=False)
+    if any(isinstance(l, TableSigmoid) for l in model.layers):
+        # trained with --sigmoid_table: hls4ml builds its own sigmoid table, so hand it a plain sigmoid (no weights)
+        model = tf.keras.models.clone_model(model, clone_function=lambda l: Activation('sigmoid', name=l.name)
+                                            if isinstance(l, TableSigmoid) else l.__class__.from_config(l.get_config()))
+        model.set_weights(load_qmodel(args.model, compile=False).get_weights())
+        print("NOTE: replaced the emulated sigmoid table by a plain sigmoid for hls4ml (same weights)")
 
     # --- hls4ml config: one setting per layer, fully parallel (Latency strategy, ReuseFactor 1) like the current firmware ---
     hls_cfg = hls4ml.utils.config_from_keras_model(model, granularity="name", backend="Vitis")
@@ -66,7 +74,7 @@ def main(args):
         if cfg["model_fn"] == "plain_dense_network":
             X = joblib.load(model_paths(args.model)[1]).transform(X)
         X = [np.ascontiguousarray(x, dtype=np.float32) for x in X] if isinstance(X, list) else np.ascontiguousarray(X, dtype=np.float32)
-        k_id, k_pt = split_outputs(model.predict(X, verbose=0))
+        k_id, k_pt = split_outputs(model.predict(X, verbose=0), model.output_names)
         h = hls_model.predict(X)
         h_id, h_pt = (h[0].ravel(), h[1].ravel()) if isinstance(h, list) else (np.asarray(h).reshape(len(k_id), -1)[:, 0], None)
         print("ID score: max |Keras - HLS| = %.4f (mean %.4f)" % (np.abs(k_id - h_id).max(), np.abs(k_id - h_id).mean()))

@@ -12,7 +12,7 @@ TRACK = Tracker()   # MLflow run of this training (set in main; ended as FAILED 
 class EpochTable(tf.keras.callbacks.Callback):
     """One short row per epoch (train / val), used instead of Keras' progress bar when the output is not a terminal
     (notebook, SLURM log): the progress bar there turns into many broken lines."""
-    ORDER = ["loss", "ID loss", "pT loss", "ID AUC", "ID acc"]
+    ORDER = ["loss", "ID loss", "pT loss", "charge loss", "ID AUC", "ID acc", "charge acc"]
 
     @staticmethod
     def column(key):
@@ -21,6 +21,8 @@ class EpochTable(tf.keras.callbacks.Callback):
         k = key.lower()
         if k == "loss":
             return "loss"
+        if "charge_output" in k:
+            return "charge loss" if k.endswith("_loss") else "charge acc" if k.endswith("accuracy") else None
         if k.endswith("pt_output_loss"):
             return "pT loss"
         if k.endswith("_loss"):
@@ -68,6 +70,9 @@ def parse_args(argv=None):
     p.add_argument("--n_sig_events", default="all")
     p.add_argument("--n_bkg_events", default="all")
     p.add_argument("--n_qcd_events", default="all")
+    # QCD also in validation: QCD events split train / val (val = qcd_val_frac of them). Default: all QCD in training
+    p.add_argument("--qcd_in_val", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--qcd_val_frac", type=float, default=0.2)
     # seed for the event shuffle and the train/val/test split (null: --seed)
     p.add_argument("--data_seed", type=int, default=None)
     # only print which files are read, then stop
@@ -82,6 +87,8 @@ def parse_args(argv=None):
 
     #===========================model and its inputs============================================
     p.add_argument("--model_fn", default="deepset", choices=ALL_MODELS)
+    # particles per candidate (highest pT first); at most what the ntuples store. The firmware network takes 10
+    p.add_argument("--n_particles", type=int, default=N_PARTS)
     # per-particle inputs: m_inputs (8) always; add fields by index, e.g. --extra_inputs "[0-3,5]"
     p.add_argument("--extra_inputs", default="none")       # 0 z0, 1 dxy, 2 track quality, 3 PUPPI weight, 4 e/gamma ID, 5 charge
     p.add_argument("--unassigned_inputs", default="none")  # 0-1 track x,y; 2-4 track MVAs; 5-6 calo eta,phi; 7 chi2; 8 nStubs; 9 nPar; 10 H/E; 11 cluster pT
@@ -97,6 +104,22 @@ def parse_args(argv=None):
     # deep sets: skip empty particle slots in the average, and add the particle count
     p.add_argument("--mask_empty", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--add_count", action=argparse.BooleanOptionalAction, default=True)
+    # transformer / transformer_cnn_features: encoder blocks, vector size per particle, attention heads (must divide
+    # tf_dim), feed-forward size (usually 2-4 x tf_dim), and normalization: none (default) | batch (exact on chip) | layer
+    p.add_argument("--tf_layers", type=int, default=2)
+    p.add_argument("--tf_dim", type=int, default=32)
+    p.add_argument("--tf_heads", type=int, default=2)
+    p.add_argument("--tf_ff", type=int, default=64)
+    p.add_argument("--tf_norm", default="none", choices=["none", "batch", "layer"])
+    # attention softmax: exact, or the firmware's lookup-table version (hls4ml 'stable' softmax) with these
+    # table types ap_fixed<width,integer> (exp table: also sets how finely the 1/sum table is indexed)
+    p.add_argument("--tf_softmax", default="exact", choices=["exact", "table"])
+    p.add_argument("--tf_softmax_exp_table", default="18,5")
+    p.add_argument("--tf_softmax_inv_table", default="18,8")
+    # firmware emulation in training (quantized models): hidden Dense / Conv outputs rounded to ap_fixed<16,6>
+    # before the ReLU; ID score through the firmware's 1024-entry sigmoid table
+    p.add_argument("--quantize_dense_out", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--sigmoid_table", action=argparse.BooleanOptionalAction, default=False)
     # firmware baseline only (M2, on hold): normalization layer on the raw inputs. Changes the firmware -> default off
     p.add_argument("--input_norm", action=argparse.BooleanOptionalAction, default=False,
                    help="firmware baseline only: normalization layer on the raw inputs (the other models already normalize)")
@@ -106,6 +129,11 @@ def parse_args(argv=None):
     p.add_argument("--pt_regress", action=argparse.BooleanOptionalAction, default=None)
     # total loss = gamma * ID loss + (1 - gamma) * pT loss. Default: 0.3 for the firmware baseline (deployed recipe), 0.7 otherwise
     p.add_argument("--gamma", type=float, default=None)
+    # third head for the tau charge (probability that the tau is positive), trained on real taus with the true charge
+    # (-sign(genpdgid1)); loss = gamma * ID + charge_lambda * charge + (1 - gamma - charge_lambda) * pT
+    # (without --pt_regress: (1 - charge_lambda) * ID + charge_lambda * charge)
+    p.add_argument("--charge_head", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--charge_lambda", type=float, default=0.)
     # gradual magnitude pruning from 0 to this fraction of zero weights. Default: 0.6 for the firmware baseline, 0 otherwise
     p.add_argument("--prune_sparsity", type=float, default=None)
     # also train the pT head on fakes (MinBias + QCD) with target ratio 1 = "no correction" (slide 7 fix; training only).
@@ -127,6 +155,9 @@ def parse_args(argv=None):
     # balance: sig = bkg in every pT bin; flat: + every pT bin counts equally (more weight at high pT)
     # ("unweighted" from older configs = none)
     p.add_argument("--pt_weighting", default="none", choices=["none", "class", "balance", "flat", "unweighted"])
+    # training weight x this for candidates with L1 |eta| >= 1.5 (endcap), signal and background alike; 1 = off.
+    # Applies on top of --pt_weighting, to the ID and the pT loss (and to the validation weights); mean weight kept at 1
+    p.add_argument("--endcap_boost", type=float, default=1.0)
 
     #===========================training============================================
     # continue training model_out; the result is saved under a NEW name (<model_out>_cont.h5)
@@ -186,10 +217,31 @@ def new_name(path):
     return out
 
 
+def check_low_logits(model, X):
+    """Warn if ID logits (the input of the final sigmoid) go below -8: the copy of nnet_activation.h in the tau
+    firmware maps those to a score of ~1 instead of ~0 (unsigned table index, no < 0 check)."""
+    names = [l.name for l in model.layers if l.name in ("jet_id_output", "jetID_output")]
+    if not names:
+        return
+    try:
+        layer = model.get_layer(names[0])
+        # last call of the layer = the one in this model (pruning-stripped models reuse layers of the pruned one)
+        logit_t = layer.get_input_at(len(layer._inbound_nodes) - 1)
+        logits = tf.keras.Model(model.inputs, logit_t).predict(X, batch_size=1024, verbose=0)
+    except Exception as e:
+        print("(could not check the ID logits: %s)" % e)
+        return
+    frac = float(np.mean(np.asarray(logits) < -8.))
+    if frac > 0:
+        print("WARNING: %.2f%% of validation candidates have an ID logit below -8. The tau firmware's copy of the hls4ml "
+              "sigmoid gives those a score of ~1 (unsigned index, missing < 0 check in nnet_activation.h); fix the "
+              "firmware (int index + 'if (index < 0) index = 0;') before deploying this model." % (100 * frac))
+
+
 def main(args):
     # ------- defaults that depend on the model (firmware baseline = deployed training recipe) -------
     fw = args.model_fn == FIRMWARE_MODEL
-    defaults = FIRMWARE_RECIPE if fw else {"gamma": 0.7, "prune_sparsity": 0., "batch_size": 100, "epochs": 45}
+    defaults = FIRMWARE_RECIPE if fw else {"gamma": 0.7, "prune_sparsity": 0., "batch_size": 100, "epochs": 55}
     for k, v in defaults.items():
         if getattr(args, k) is None:
             setattr(args, k, v)
@@ -223,10 +275,11 @@ def main(args):
 
     # ------- settings (stored in <model>_config.json so plot.py / predict.py rebuild the same inputs) -------
     cfg = {k: getattr(args, k) for k in
-           ["model_fn", "split_bits", "quantize_w_act", "firmware_io_precision", "jet_grid", "mask_empty", "add_count",
-            "input_norm", "pt_regress", "gamma", "prune_sparsity", "pt_train_fakes", "pt_norm", "pt_weighting", "pt_cut", "pt_max",
+           ["model_fn", "n_particles", "tf_layers", "tf_dim", "tf_heads", "tf_ff", "tf_norm", "tf_softmax", "tf_softmax_exp_table",
+            "tf_softmax_inv_table", "quantize_dense_out", "sigmoid_table", "split_bits", "quantize_w_act", "firmware_io_precision", "jet_grid", "mask_empty", "add_count",
+            "input_norm", "pt_regress", "gamma", "charge_head", "charge_lambda", "prune_sparsity", "pt_train_fakes", "pt_norm", "pt_weighting", "endcap_boost", "pt_cut", "pt_max",
             "eta_min", "eta_max", "train_frac", "val_frac", "test_frac", "seed", "batch_size", "epochs", "learning_rate", "min_lr", "lr_factor", "optimizer", "weight_decay", "l1_reg", "l2_reg", "dropout",
-            "sig_dirs", "bkg_dir", "qcd_dir", "n_sig_events", "n_bkg_events", "n_qcd_events", "data_seed"]}
+            "sig_dirs", "bkg_dir", "qcd_dir", "n_sig_events", "n_bkg_events", "n_qcd_events", "data_seed", "qcd_in_val", "qcd_val_frac"]}
     cfg["extra_inputs"] = parse_index_list(args.extra_inputs, len(extra_feat_names), "extra_inputs")
     cfg["unassigned_inputs"] = parse_index_list(args.unassigned_inputs, len(unassigned_feat_names), "unassigned_inputs")
     check_config(cfg)
@@ -276,12 +329,21 @@ def main(args):
     y_train, y_val = train['Y_jetID'], val['Y_jetID']
     w_train = train_weights(y_train, train['reco_pt'], class_labels, mode=args.pt_weighting)
     w_val   = train_weights(y_val,   val['reco_pt'],   class_labels, mode=args.pt_weighting)
+    if args.endcap_boost != 1.0:   # more weight on endcap candidates (sig and bkg alike), mean kept at 1
+        if args.endcap_boost <= 0:
+            raise ValueError("--endcap_boost must be > 0")
+        w_train = w_train * np.where(np.abs(train['eta']) >= BARREL_ETA, args.endcap_boost, 1.); w_train /= w_train.mean()
+        w_val = w_val * np.where(np.abs(val['eta']) >= BARREL_ETA, args.endcap_boost, 1.); w_val /= w_val.mean()
+        print("Endcap boost x%g: endcap candidates now carry %.0f%% of the training weight"
+              % (args.endcap_boost, 100 * w_train[np.abs(train['eta']) >= BARREL_ETA].sum() / w_train.sum()))
 
     # --- build (or reload) the model ---
     if args.load:
         model = load_qmodel(model_in, compile=False)
-        if (len(model.outputs) == 2) != args.pt_regress:
-            raise ValueError("%s has %i output(s), but --pt_regress is %s" % (model_in, len(model.outputs), args.pt_regress))
+        n_expected = 1 + bool(args.pt_regress) + bool(args.charge_head)
+        if len(model.outputs) != n_expected:
+            raise ValueError("%s has %i output(s), but --pt_regress %s / --charge_head %s need %i"
+                             % (model_in, len(model.outputs), args.pt_regress, args.charge_head, n_expected))
         print("Loaded %s; will save to %s" % (model_in, model_out))
     else:
         model = build_model(cfg, X_train)
@@ -315,19 +377,35 @@ def main(args):
     print("Optimizer: %s (learning rate %g%s) | weight regularization L1 %g, L2 %g | dropout %g"
           % (args.optimizer, args.learning_rate, ", weight decay %g" % args.weight_decay if args.optimizer == "adamw" else "",
              args.l1_reg, args.l2_reg, args.dropout))
-    if args.pt_regress:
-        id_name, pt_name = model.output_names
-        model.compile(optimizer = opt,
-                loss = {id_name: 'binary_crossentropy', pt_name: 'mean_squared_error'},
-                loss_weights = {id_name: args.gamma, pt_name: 1. - args.gamma},
-                weighted_metrics = {id_name: ['accuracy', 'AUC']})
-        # pT target = gen pT / L1 pT for taus, 1 for fakes. Fakes get weight 0 in the pT loss, unless --pt_train_fakes
-        pt_w_train = w_train if args.pt_train_fakes else w_train * (y_train == 1)
-        pt_w_val = w_val if args.pt_train_fakes else w_val * (y_val == 1)
-        y_fit = {id_name: y_train, pt_name: train['Y_pt_corr']}
-        w_fit = {id_name: w_train, pt_name: pt_w_train}
-        val_data = (X_val, {id_name: y_val, pt_name: val['Y_pt_corr']},
-                           {id_name: w_val, pt_name: pt_w_val})
+    if args.pt_regress or args.charge_head:
+        names = model.output_names
+        id_name = names[0]
+        lam = args.charge_lambda if args.charge_head else 0.
+        loss, loss_w = {id_name: 'binary_crossentropy'}, {id_name: args.gamma if args.pt_regress else 1. - lam}
+        metrics = {id_name: ['accuracy', 'AUC']}
+        y_fit, w_fit, y_v, w_v = {id_name: y_train}, {id_name: w_train}, {id_name: y_val}, {id_name: w_val}
+        if args.pt_regress:
+            # pT target = gen pT / L1 pT for taus, 1 for fakes. Fakes get weight 0 in the pT loss, unless --pt_train_fakes
+            pt_name = names[output_index(names, "pt_output")]
+            loss[pt_name], loss_w[pt_name] = 'mean_squared_error', 1. - args.gamma - lam
+            y_fit[pt_name], y_v[pt_name] = train['Y_pt_corr'], val['Y_pt_corr']
+            w_fit[pt_name] = w_train if args.pt_train_fakes else w_train * (y_train == 1)
+            w_v[pt_name] = w_val if args.pt_train_fakes else w_val * (y_val == 1)
+        if args.charge_head:
+            # charge target: 1 = positive tau, 0 = negative; only real taus with a known true charge count
+            ch_name = names[output_index(names, "charge_output")]
+            loss[ch_name], loss_w[ch_name], metrics[ch_name] = 'binary_crossentropy', lam, ['accuracy']
+            for d, y_d, w_d, ys, ws in [(train, y_train, w_train, y_fit, w_fit), (val, y_val, w_val, y_v, w_v)]:
+                known = (y_d == 1) & np.isfinite(d['gen_charge']) & (d['gen_charge'] != 0)
+                ys[ch_name] = (np.nan_to_num(d['gen_charge']) > 0).astype(np.float32)
+                ws[ch_name] = w_d * known
+            if not (w_fit[ch_name] > 0).any():
+                raise ValueError("--charge_head: no true tau charge in the training data (needs the genpdgid1 branch "
+                                 "in the ntuples)")
+            print("Charge head: %i training taus with a true charge (%.0f%% positive); loss weights: %s"
+                  % ((w_fit[ch_name] > 0).sum(), 100 * y_fit[ch_name][w_fit[ch_name] > 0].mean(), loss_w))
+        model.compile(optimizer = opt, loss = loss, loss_weights = loss_w, weighted_metrics = metrics)
+        val_data = (X_val, y_v, w_v)
     else:
         model.compile(optimizer = opt, loss='binary_crossentropy', weighted_metrics = ['accuracy', 'AUC'])
         y_fit, w_fit, val_data = y_train, w_train, (X_val, y_val, w_val)
@@ -354,9 +432,10 @@ def main(args):
         print("Fraction of zero weights after pruning: %.2f" % np.mean(w == 0))
 
     # --- sanity check: a constant ID score means the ID head stopped learning ---
-    id_val, _ = split_outputs(model.predict(X_val, batch_size = 1024, verbose = 0))
+    id_val, _ = split_outputs(model.predict(X_val, batch_size = 1024, verbose = 0), model.output_names)
     if np.std(id_val) < 1e-3:
         print("WARNING: the ID score is constant on the validation set (ID head collapsed). Try a higher --gamma or --pt_norm.")
+    check_low_logits(model, X_val)
 
     # --- save trained model (.h5) + its config ---
     # --- final numbers for MLflow (val ROC AUC WITHOUT weights, so runs with different --pt_weighting compare fairly) ---

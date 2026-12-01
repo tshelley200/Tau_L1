@@ -46,6 +46,18 @@ if [ "${DRY_RUN:-0}" = "1" ]; then
 fi
 
 mkdir -p "$LOG_DIR" "$MODEL_DIR"
+
+# create the MLflow experiments now, once: many jobs starting together can't safely create the same one themselves
+EXPS=$(basename "$MODEL_DIR")
+for c in $(echo "$LINES" | grep -oE -- '--config +[^ ]+' | awk '{print $2}'); do
+    e=$(grep -E '^mlflow_experiment:' "$c" | awk '{print $2}' | tr -d "'\"")
+    if [ -n "$e" ] && [ "$e" != "null" ]; then EXPS="$EXPS $e"; fi
+done
+EXPS="$EXPS $(echo "$LINES" | grep -oE -- '--mlflow_experiment +[^ ]+' | awk '{print $2}')"
+if [ -n "$PYTHON_BIN" ]; then
+    "$PYTHON_BIN" "$REPO_DIR/merged_training/tracking.py" "$MLFLOW_TRACKING_URI" $(echo $EXPS | tr ' ' '\n' | sort -u) \
+        || echo "WARNING: could not create the MLflow experiments in advance"
+fi
 GRES=""; [ "${GPUS:-0}" -gt 0 ] && GRES="--gres=gpu:$GPUS"   # GPUS=0: CPU-only jobs
 sbatch --array=1-"$N"%"$MAX_PARALLEL" \
        --partition="$PARTITION" $GRES --cpus-per-task="$CPUS" --mem="$MEM" --time="$TIME" \
